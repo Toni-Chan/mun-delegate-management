@@ -1,0 +1,11 @@
+/target
+/data/*.db
+/data/*.db-wal
+/data/*.db-shm
+/data/backups/
+/uploads/*
+!/uploads/.gitkeep
+.env
+*.log
+.DS_Store
+Thumbs.db

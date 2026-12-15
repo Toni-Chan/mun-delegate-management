@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MUN Delegate Management System / 模联代表管理系统</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="impersonation-banner" class="banner banner-warn hidden"></div>
+  <div id="maintenance-banner" class="banner banner-info hidden"></div>
+
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand" id="brand-home" role="button" tabindex="0">
+        <div class="brand-crest">UN</div>
+        <div>
+          <div class="brand-title" id="brand-title">模联代表管理系统</div>
+          <div class="brand-sub" id="brand-sub">Model United Nations Delegate Management Platform</div>
+        </div>
+      </div>
+
+      <nav class="nav-links" id="nav-links"></nav>
+
+      <div class="topbar-actions">
+        <select id="locale-select" class="locale-select" aria-label="Language"></select>
+        <div id="user-chip" class="user-chip hidden"></div>
+        <button id="logout-btn" class="btn btn-ghost btn-sm hidden"></button>
+      </div>
+    </div>
+  </header>
+
+  <main id="app-root" class="container"></main>
+
+  <footer class="footer">
+    <div class="container footer-inner">
+      <span id="footer-brand">MUN Delegate Management System</span>
+      <span id="footer-version">v0.2.0</span>
+    </div>
+  </footer>
+
+  <div id="modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="modal-title"></h3>
+        <button id="modal-close" class="icon-btn" aria-label="Close">&times;</button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <div id="toast-container" class="toast-container"></div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

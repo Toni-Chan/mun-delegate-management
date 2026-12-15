@@ -1,0 +1,33 @@
+services:
+  mun-app:
+    build: .
+    container_name: mun-delegate-management
+    restart: unless-stopped
+    environment:
+      - HOST=0.0.0.0
+      - PORT=8080
+      - DATABASE_PATH=/app/data/mun.db
+      - UPLOAD_DIR=/app/uploads
+      - SEED_DEMO_DATA=true
+      # Configure 253 SMS gateway credentials for production SMS delivery:
+      # - SMS_253_ACCOUNT=your_account
+      # - SMS_253_PASSWORD=your_password
+    volumes:
+      - ./data:/app/data
+      - ./uploads:/app/uploads
+    ports:
+      - "8080:8080"
+
+  # Optional Nginx reverse proxy with HTTPS (uncomment after placing TLS certs in ./deploy/certs)
+  # nginx:
+  #   image: nginx:1.27-alpine
+  #   container_name: mun-nginx
+  #   restart: unless-stopped
+  #   depends_on:
+  #     - mun-app
+  #   ports:
+  #     - "80:80"
+  #     - "443:443"
+  #   volumes:
+  #     - ./deploy/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+  #     - ./deploy/certs:/etc/nginx/certs:ro
