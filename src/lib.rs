@@ -2,13 +2,18 @@
 
 pub mod auth;
 pub mod config;
+pub mod crypto;
 pub mod db;
 pub mod error;
 pub mod excel;
 pub mod notifications;
+pub mod print_gen;
 pub mod routes;
 
-use axum::extract::DefaultBodyLimit;
+use axum::extract::{DefaultBodyLimit, Request};
+use axum::http::{header, HeaderValue};
+use axum::middleware::{self, Next};
+use axum::response::Response;
 use axum::routing::{delete, get, post, put};
 use axum::Router;
 use rusqlite::Connection;
@@ -18,10 +23,36 @@ use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 
 use crate::config::AppConfig;
+use crate::crypto::{RateLimiter, SensitiveDataCipher};
 
 pub struct AppState {
     pub db: Mutex<Connection>,
     pub config: AppConfig,
+    pub cipher: SensitiveDataCipher,
+    pub rate_limiter: RateLimiter,
+}
+
+async fn security_headers_middleware(req: Request, next: Next) -> Response {
+    let is_api = req.uri().path().starts_with("/api/");
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    // SAMEORIGIN enables same-origin split-screen grading PDF iframes while blocking third-party clickjacking
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("SAMEORIGIN"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    if is_api {
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store, private"),
+        );
+    }
+    resp
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
@@ -60,6 +91,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/delegate/email-change",
             post(routes::delegate::request_email_change),
+        )
+        .route(
+            "/delegate/identity-proof",
+            post(routes::delegate::upload_identity_proof),
         )
         .route("/delegate/round1", post(routes::delegate::submit_round1))
         .route("/delegate/round2", post(routes::delegate::submit_round2))
@@ -104,8 +139,20 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(routes::management::export_delegates_xlsx),
         )
         .route(
+            "/mgmt/export/delegates.csv",
+            get(routes::management::export_delegates_csv),
+        )
+        .route(
+            "/mgmt/export/countries.csv",
+            get(routes::management::export_countries_csv),
+        )
+        .route(
             "/mgmt/delegates/{user_id}",
             put(routes::management::update_delegate_details),
+        )
+        .route(
+            "/mgmt/delegates/{user_id}/reveal-id-card",
+            post(routes::management::reveal_delegate_id_card),
         )
         .route(
             "/mgmt/delegates/{user_id}/drop",
@@ -168,7 +215,18 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/mgmt/notifications",
             get(routes::management::list_notifications),
         )
-        // Admin Portal (3.7)
+        // Placards, Badges & Photoshop PSD Templates (Item 7)
+        .route(
+            "/print/templates/default/{kind}",
+            get(routes::print::download_default_psd),
+        )
+        .route(
+            "/print/templates/{kind}",
+            post(routes::print::upload_print_template),
+        )
+        .route("/print/placards", get(routes::print::generate_placards))
+        .route("/print/badges", get(routes::print::generate_badges))
+        // Admin & Dais Committee Portal (3.7 & Items 1, 2, 3, 6)
         .route(
             "/admin/conference",
             put(routes::admin::update_conference_settings),
@@ -185,6 +243,14 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/admin/committees/{committee_id}/delegations/import",
             post(routes::admin::import_committee_delegations_excel),
+        )
+        .route(
+            "/admin/committees/{committee_id}/seats",
+            post(routes::admin::add_committee_seat),
+        )
+        .route(
+            "/admin/committees/{committee_id}/seats/{seat_id}",
+            delete(routes::admin::delete_committee_seat),
         )
         .route(
             "/admin/special-services",
@@ -207,11 +273,16 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             post(routes::admin::deactivate_accounts),
         )
         .route(
+            "/admin/accounts/batch-deactivate",
+            post(routes::admin::batch_deactivate_by_scope),
+        )
+        .route(
             "/admin/accounts/{user_id}/permissions",
             put(routes::admin::update_account_permissions),
         )
         .route("/admin/force-login", post(routes::admin::force_login))
         .route("/admin/system", put(routes::admin::update_system_info))
+        .route("/admin/reset-system", post(routes::admin::reset_system))
         .route("/admin/audit-logs", get(routes::admin::list_audit_logs))
         .route("/admin/backup", get(routes::admin::download_db_backup));
 
@@ -221,7 +292,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .nest("/api", api)
         .fallback_service(static_service)
-        .layer(DefaultBodyLimit::max(6 * 1024 * 1024))
+        .layer(middleware::from_fn(security_headers_middleware))
+        .layer(DefaultBodyLimit::max(28 * 1024 * 1024))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
         .with_state(state)

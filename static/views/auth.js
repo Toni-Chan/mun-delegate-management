@@ -121,7 +121,7 @@ export function renderAuthView(root, state, onAuthenticated) {
   } else if (currentTab === 'mgmt_login') {
     renderLoginCard(body, 'management', i18n.t('auth.mgmt_login'), onAuthenticated);
   } else if (currentTab === 'delegate_register') {
-    renderDelegateRegister(body, committees, () => {
+    renderDelegateRegister(body, committees, conf.require_id_number !== false, () => {
       currentTab = 'team_portal';
       renderAuthView(root, state, onAuthenticated);
     });
@@ -166,7 +166,22 @@ function renderLoginCard(container, portal, heading, onAuthenticated) {
   });
 }
 
-function renderDelegateRegister(container, committees, onGoCreateTeam) {
+function verifyChinaIdClient(raw) {
+  const id = (raw || '').trim().toUpperCase();
+  if (!/^\d{17}[\dX]$/.test(id)) return false;
+  const y = Number(id.slice(6, 10));
+  const m = Number(id.slice(10, 12));
+  const d = Number(id.slice(12, 14));
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  if (dt.getUTCFullYear() !== y || dt.getUTCMonth() + 1 !== m || dt.getUTCDate() !== d) return false;
+  const weights = [7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2];
+  const checkChars = '10X98765432';
+  let sum = 0;
+  for (let i = 0; i < 17; i++) sum += Number(id[i]) * weights[i];
+  return id[17] === checkChars[sum % 11];
+}
+
+function renderDelegateRegister(container, committees, requireIdNumber, onGoCreateTeam) {
   const committeeOptions = committees
     .map((c) => `<option value="${c.id}">${esc(c.name)}</option>`)
     .join('');
@@ -175,6 +190,15 @@ function renderDelegateRegister(container, committees, onGoCreateTeam) {
     <div class="card">
       <h3 class="card-title" style="margin-bottom:14px;">${esc(i18n.t('auth.delegate_register'))}</h3>
       <form id="delegate-reg-form" class="form-grid">
+        <div class="form-group">
+          <label>${esc(i18n.t('reg.type'))} *</label>
+          <select id="reg-type">
+            <option value="normal">${esc(i18n.t('reg.type.normal'))}</option>
+            <option value="internal">${esc(i18n.t('reg.type.internal'))}</option>
+            <option value="observer">${esc(i18n.t('reg.type.observer'))}</option>
+            <option value="faculty_advisor">${esc(i18n.t('reg.type.faculty_advisor'))}</option>
+          </select>
+        </div>
         <div class="form-group">
           <label>${esc(i18n.t('reg.name'))} *</label>
           <input type="text" id="reg-name" required />
@@ -210,10 +234,24 @@ function renderDelegateRegister(container, committees, onGoCreateTeam) {
           <label>${esc(i18n.t('reg.phone'))} *</label>
           <input type="text" id="reg-phone" required />
         </div>
+        ${
+          requireIdNumber
+            ? `
         <div class="form-group">
-          <label>${esc(i18n.t('reg.id_card'))} *</label>
-          <input type="text" id="reg-idcard" required />
+          <label>ID Type / 证件类型 *</label>
+          <select id="reg-id-type">
+            <option value="china_id">Chinese National ID (18-digit auto-verified / 中国居民身份证)</option>
+            <option value="passport">Passport / 护照</option>
+            <option value="other">Other Government ID / 其他有效证件</option>
+          </select>
         </div>
+        <div class="form-group">
+          <label>${esc(i18n.t('reg.id_card'))} * <span style="font-weight:400;color:var(--muted);">(AES-256 encrypted)</span></label>
+          <input type="text" id="reg-idcard" required />
+          <span id="idcard-check-hint" style="font-size:0.78rem;"></span>
+        </div>`
+            : `<div class="form-group full"><div class="notice-box" style="margin:0;">ID / Passport collection is disabled by the conference organizer (本次会议未开启证件号采集).</div></div>`
+        }
         <div class="form-group">
           <label>${esc(i18n.t('reg.email_note'))} *</label>
           <input type="email" id="reg-email" required />
@@ -221,15 +259,6 @@ function renderDelegateRegister(container, committees, onGoCreateTeam) {
         <div class="form-group">
           <label>${esc(i18n.t('auth.password'))} *</label>
           <input type="password" id="reg-password" minlength="6" required />
-        </div>
-        <div class="form-group">
-          <label>${esc(i18n.t('reg.type'))} *</label>
-          <select id="reg-type">
-            <option value="normal">${esc(i18n.t('reg.type.normal'))}</option>
-            <option value="internal">${esc(i18n.t('reg.type.internal'))}</option>
-            <option value="observer">${esc(i18n.t('reg.type.observer'))}</option>
-            <option value="faculty_advisor">${esc(i18n.t('reg.type.faculty_advisor'))}</option>
-          </select>
         </div>
 
         <div class="form-group" id="choice1-group">
@@ -344,6 +373,32 @@ function renderDelegateRegister(container, committees, onGoCreateTeam) {
   };
   typeSel.addEventListener('change', syncTypeUI);
 
+  // Live Chinese National ID checksum feedback
+  const idTypeEl = container.querySelector('#reg-id-type');
+  const idCardEl = container.querySelector('#reg-idcard');
+  const idHintEl = container.querySelector('#idcard-check-hint');
+  if (idTypeEl && idCardEl && idHintEl) {
+    const checkIdLive = () => {
+      const val = idCardEl.value.trim();
+      if (!val) {
+        idHintEl.textContent = '';
+        return;
+      }
+      if (idTypeEl.value === 'china_id') {
+        const ok = verifyChinaIdClient(val);
+        idHintEl.style.color = ok ? 'var(--success)' : 'var(--danger)';
+        idHintEl.textContent = ok
+          ? '✓ Valid 18-digit Chinese National ID checksum / 身份证校验通过'
+          : '✗ Invalid 18-digit Chinese National ID or checksum / 身份证号格式或校验位不正确';
+      } else {
+        idHintEl.style.color = 'var(--muted)';
+        idHintEl.textContent = 'Encrypted with AES-256-GCM at rest / 证件号采用 AES-256-GCM 加密存储';
+      }
+    };
+    idTypeEl.addEventListener('change', checkIdLive);
+    idCardEl.addEventListener('input', checkIdLive);
+  }
+
   let registeredEmail = '';
   container.querySelector('#delegate-reg-form').addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -370,7 +425,8 @@ function renderDelegateRegister(container, committees, onGoCreateTeam) {
         participation_mode: modeSel.value,
         team_join_code: modeSel.value === 'team' ? container.querySelector('#reg-team-code').value : null,
         phone: container.querySelector('#reg-phone').value,
-        id_card: container.querySelector('#reg-idcard').value,
+        id_type: idTypeEl ? idTypeEl.value : 'none',
+        id_card: idCardEl ? idCardEl.value : null,
         email: container.querySelector('#reg-email').value,
         password: container.querySelector('#reg-password').value,
         delegate_type: typeSel.value,

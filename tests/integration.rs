@@ -8,7 +8,12 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 use mun_delegate_management::config::AppConfig;
+use mun_delegate_management::crypto::{RateLimiter, SensitiveDataCipher};
 use mun_delegate_management::db::init_database;
+use mun_delegate_management::print_gen::{
+    default_badge_zones, default_placard_zones, encode_psd_template, load_template_from_bytes,
+    render_default_badge_base, render_default_placard_base,
+};
 use mun_delegate_management::{build_router, AppState};
 
 struct TestApp {
@@ -34,11 +39,16 @@ impl TestApp {
             sms_253_account: String::new(),
             sms_253_password: String::new(),
             seed_demo_data: true,
+            id_card_encryption_key: None,
+            font_path: None,
         };
-        let conn = init_database(&db_path, true).unwrap();
+        let cipher = SensitiveDataCipher::from_env_or_keyfile(None, &db_path).unwrap();
+        let conn = init_database(&db_path, true, &cipher).unwrap();
         let state = Arc::new(AppState {
             db: Mutex::new(conn),
             config,
+            cipher,
+            rate_limiter: RateLimiter::new(900, 100),
         });
         Self {
             router: build_router(state),
@@ -113,7 +123,8 @@ async fn full_delegate_academic_payment_rbac_workflow() {
         "school": "清华大学",
         "participation_mode": "individual",
         "phone": "13900139001",
-        "id_card": "110101200401019999",
+        "id_type": "china_id",
+        "id_card": "110101200401019997",
         "email": "zhang.ming@tsinghua.edu.cn",
         "password": "Password123!",
         "delegate_type": "normal",
@@ -229,7 +240,20 @@ async fn full_delegate_academic_payment_rbac_workflow() {
         .iter()
         .find(|d| d["user_id"] == new_uid)
         .unwrap();
-    assert_eq!(zhang_for_adm["id_card"], "110101200401019999");
+    // Bulk list is always masked by default; Admin reveals on demand with audit trail
+    assert!(zhang_for_adm["id_card"].as_str().unwrap().contains('*'));
+    assert_eq!(zhang_for_adm["can_reveal_id_card"], true);
+
+    let (st, rev_res) = app
+        .json_req(
+            Method::POST,
+            &format!("/api/mgmt/delegates/{new_uid}/reveal-id-card"),
+            Some(&adm_tok),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(rev_res["id_card"], "110101200401019997");
 
     let (st, _) = app
         .json_req(
@@ -471,7 +495,8 @@ async fn team_leader_and_committee_seat_generation_workflow() {
                 "participation_mode": "team",
                 "team_join_code": "1898",
                 "phone": "13700137001",
-                "id_card": "110108200405051234",
+                "id_type": "china_id",
+                "id_card": "110108200405051235",
                 "email": "li.hua@pku.edu.cn",
                 "password": "Password123!",
                 "delegate_type": "normal"
@@ -733,4 +758,346 @@ async fn admission_fee_cannot_be_paid_twice_but_extra_events_and_post_refund_rep
         )
         .await;
     assert_eq!(st, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn security_rbac_admin_reset_id_modes_and_psd_print_workflows() {
+    let app = TestApp::new();
+
+    // Login as Dais, Super Team, Admin, and Internal Delegate
+    let (_, dais_l) = app
+        .json_req(
+            Method::POST,
+            "/api/auth/login",
+            None,
+            Some(json!({ "email": "dais.unsc@zjumun.org", "password": "Admin123!", "portal": "management" })),
+        )
+        .await;
+    let dais_tok = dais_l["token"].as_str().unwrap().to_string();
+
+    let (_, super_l) = app
+        .json_req(
+            Method::POST,
+            "/api/auth/login",
+            None,
+            Some(json!({ "email": "super@zjumun.org", "password": "Admin123!", "portal": "management" })),
+        )
+        .await;
+    let super_tok = super_l["token"].as_str().unwrap().to_string();
+
+    let (_, adm_l) = app
+        .json_req(
+            Method::POST,
+            "/api/auth/login",
+            None,
+            Some(json!({ "email": "admin@zjumun.org", "password": "Admin123!", "portal": "management" })),
+        )
+        .await;
+    let adm_tok = adm_l["token"].as_str().unwrap().to_string();
+    let adm_uid = adm_l["user_id"].as_i64().unwrap();
+
+    let (_, conf_res) = app.json_req(Method::GET, "/api/conference", None, None).await;
+    let unsc_id = conf_res["committees"][0]["id"].as_i64().unwrap();
+    let disec_id = conf_res["committees"][1]["id"].as_i64().unwrap();
+
+    // Item 1: Dais CANNOT edit Conference Basic Information (403); Super Team CAN (200)
+    let update_conf_payload = json!({
+        "title_zh": "浙大模联",
+        "title_en": "ZJUMUN",
+        "overview_zh": "概述",
+        "overview_en": "Overview",
+        "guide_zh": "指引",
+        "guide_en": "Guide",
+        "round1_deadline": "2027-02-01T23:59",
+        "round2_deadline": "2027-02-15T23:59",
+        "payment_deadline": "2027-02-20T23:59",
+        "full_refund_deadline": "2027-02-18T23:59",
+        "half_refund_deadline": "2027-02-25T23:59",
+        "conference_start": "2027-03-01T09:00",
+        "conference_end": "2027-03-03T18:00",
+        "bank_card_no": "1234",
+        "bank_name": "Bank",
+        "bank_holder": "Holder",
+        "alipay_qr_path": "",
+        "alipay_email": "a@b.com",
+        "alipay_name": "Name",
+        "cash_address": "Addr",
+        "cash_recipient": "Rec",
+        "cash_postal_code": "310000",
+        "fee_normal": 300.0,
+        "fee_internal": 150.0,
+        "fee_leader": 300.0,
+        "fee_observer": 180.0,
+        "fee_faculty_advisor": 100.0,
+        "fee_hotel_per_night": 200.0,
+        "require_id_number": true
+    });
+    let (st, _) = app
+        .json_req(Method::PUT, "/api/admin/conference", Some(&dais_tok), Some(update_conf_payload.clone()))
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _) = app
+        .json_req(Method::PUT, "/api/admin/conference", Some(&super_tok), Some(update_conf_payload.clone()))
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Item 6: Dais can view/edit delegates (without revealing National ID), edit own committee & add/remove seats
+    let (_, dais_me) = app.json_req(Method::GET, "/api/auth/me", Some(&dais_tok), None).await;
+    let dperms: Vec<&str> = dais_me["permissions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(dperms.contains(&"view_delegates"));
+    assert!(dperms.contains(&"edit_delegates"));
+    assert!(dperms.contains(&"edit_committee"));
+    assert!(!dperms.contains(&"edit_conference"));
+
+    let (st, seat_add) = app
+        .json_req(
+            Method::POST,
+            &format!("/api/admin/committees/{unsc_id}/seats"),
+            Some(&dais_tok),
+            Some(json!({ "delegation_name": "荷兰", "seat_label": "荷兰 (Netherlands)", "role_type": "delegate" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let added_seat_id = seat_add["seat_id"].as_i64().unwrap();
+
+    // Dais cannot edit another committee (DISEC)
+    let (st, _) = app
+        .json_req(
+            Method::POST,
+            &format!("/api/admin/committees/{disec_id}/seats"),
+            Some(&dais_tok),
+            Some(json!({ "delegation_name": "挪威" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Dais can remove position in own committee
+    let (st, _) = app
+        .json_req(
+            Method::DELETE,
+            &format!("/api/admin/committees/{unsc_id}/seats/{added_seat_id}"),
+            Some(&dais_tok),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Item 4: Logged-in internal delegate uploads identity proof
+    let (_, lin_l) = app
+        .json_req(
+            Method::POST,
+            "/api/auth/login",
+            None,
+            Some(json!({ "email": "lin.wei@zju.edu.cn", "password": "Delegate123!", "portal": "delegate" })),
+        )
+        .await;
+    let lin_tok = lin_l["token"].as_str().unwrap().to_string();
+    let lin_uid = lin_l["user_id"].as_i64().unwrap();
+
+    let (st, _) = app
+        .json_req(
+            Method::POST,
+            "/api/delegate/identity-proof",
+            Some(&lin_tok),
+            Some(json!({
+                "proof_type": "internal",
+                "photo_url": "/api/uploads/student_ids/demo.png",
+                "college": "计算机学院",
+                "student_no": "3220109999",
+                "enrollment_year": "2022"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Dais cannot reveal National ID (403)
+    let (st, _) = app
+        .json_req(
+            Method::POST,
+            &format!("/api/mgmt/delegates/{lin_uid}/reveal-id-card"),
+            Some(&dais_tok),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Item 5: Chinese ID checksum auto-verification, Passport acceptance, and require_id_number toggle
+    let (st, _) = app
+        .json_req(
+            Method::POST,
+            "/api/auth/register",
+            None,
+            Some(json!({
+                "name": "Bad ID",
+                "gender": "男",
+                "school": "Test U",
+                "participation_mode": "individual",
+                "phone": "13900001111",
+                "id_type": "china_id",
+                "id_card": "110101200401019999", // Wrong check digit (should be 7)
+                "email": "badid@test.edu",
+                "password": "Password123!",
+                "delegate_type": "normal"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Passport accepted
+    let (st, _) = app
+        .json_req(
+            Method::POST,
+            "/api/auth/register",
+            None,
+            Some(json!({
+                "name": "Alice Intl",
+                "gender": "女",
+                "school": "Oxford University",
+                "participation_mode": "individual",
+                "phone": "+447700900123",
+                "id_type": "passport",
+                "id_card": "GB1234567",
+                "email": "alice@ox.ac.uk",
+                "password": "Password123!",
+                "delegate_type": "normal"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Toggle require_id_number = false -> registering two delegates without ID succeeds
+    let mut no_id_conf = update_conf_payload.clone();
+    no_id_conf["require_id_number"] = json!(false);
+    let (st, _) = app
+        .json_req(Method::PUT, "/api/admin/conference", Some(&adm_tok), Some(no_id_conf))
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    for idx in 1..=2 {
+        let (st, _) = app
+            .json_req(
+                Method::POST,
+                "/api/auth/register",
+                None,
+                Some(json!({
+                    "name": format!("Intl Delegate {idx}"),
+                    "gender": "男",
+                    "school": "Global High",
+                    "participation_mode": "individual",
+                    "phone": format!("1391111000{idx}"),
+                    "email": format!("intl{idx}@global.edu"),
+                    "password": "Password123!",
+                    "delegate_type": "normal"
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    // Item 7: Default PSD templates round-trip through PSD parser, plus PDF/PNG placards, badges, and CSVs
+    let placard_psd = encode_psd_template(&render_default_placard_base(), &default_placard_zones());
+    let parsed_p = load_template_from_bytes("default.psd", &placard_psd, true).unwrap();
+    assert!(parsed_p.zones.iter().any(|z| z.key == "COUNTRY"));
+    assert!(parsed_p.zones.iter().any(|z| z.key == "COUNTRY_BACK" && z.rotated_180));
+
+    let badge_psd = encode_psd_template(&render_default_badge_base(), &default_badge_zones());
+    let parsed_b = load_template_from_bytes("badge.psd", &badge_psd, false).unwrap();
+    assert!(parsed_b.zones.iter().any(|z| z.key == "NAME"));
+    assert!(parsed_b.zones.iter().any(|z| z.key == "SEAT"));
+
+    let (st, psd_dl) = app
+        .raw_req(Method::GET, "/api/print/templates/default/placard", None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(&psd_dl[0..4], b"8BPS");
+
+    let (st, pdf_placards) = app
+        .raw_req(
+            Method::GET,
+            &format!("/api/print/placards?format=pdf&committee_id={unsc_id}"),
+            Some(&dais_tok),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(&pdf_placards[0..5], b"%PDF-");
+
+    let (st, zip_badges) = app
+        .raw_req(Method::GET, "/api/print/badges?format=png", Some(&adm_tok))
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(&zip_badges[0..2], b"PK");
+
+    let (st, preview_png) = app
+        .raw_req(Method::GET, "/api/print/placards?format=preview_png", Some(&adm_tok))
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(&preview_png[0..4], b"\x89PNG");
+
+    let (st, del_csv) = app
+        .raw_req(Method::GET, "/api/mgmt/export/delegates.csv", Some(&adm_tok))
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&del_csv).contains("reg_no,name,gender"));
+
+    let (st, country_csv) = app
+        .raw_req(
+            Method::GET,
+            &format!("/api/mgmt/export/countries.csv?committee_id={unsc_id}"),
+            Some(&dais_tok),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&country_csv).contains("voting_rights"));
+
+    // Item 2: Admin account CANNOT be deactivated (403)
+    let (st, _) = app
+        .json_req(
+            Method::POST,
+            "/api/admin/accounts/deactivate",
+            Some(&adm_tok),
+            Some(json!({ "user_ids": [adm_uid] })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Item 3: Batch deactivate non-admin accounts works while preserving admin
+    let (st, batch_res) = app
+        .json_req(
+            Method::POST,
+            "/api/admin/accounts/batch-deactivate",
+            Some(&adm_tok),
+            Some(json!({ "scope": "all_non_admin" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(batch_res["deactivated"].as_u64().unwrap() >= 5);
+
+    // Item 3: System Reset leaves exemplary info & ONLY the admin account
+    let (st, _) = app
+        .json_req(
+            Method::POST,
+            "/api/admin/reset-system",
+            Some(&adm_tok),
+            Some(json!({ "confirm": "RESET" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, after_accs) = app
+        .json_req(Method::GET, "/api/admin/accounts", Some(&adm_tok), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(after_accs["accounts"].as_array().unwrap().len(), 1);
+    assert_eq!(after_accs["accounts"][0]["mgmt_role"], "admin");
+
+    let (st, after_conf) = app.json_req(Method::GET, "/api/conference", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(after_conf["committees"].as_array().unwrap().len(), 0);
+    assert!(after_conf["conference"]["title_en"].as_str().unwrap().contains("Exemplary"));
 }

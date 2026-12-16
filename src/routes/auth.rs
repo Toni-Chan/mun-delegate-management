@@ -12,9 +12,11 @@ use crate::auth::{
     authenticate, create_session, generate_6digit_code, hash_password, log_audit,
     make_logout_cookie, make_session_cookie, verify_password,
 };
+use crate::crypto::validate_identity_document;
 use crate::error::{AppError, AppResult};
 use crate::notifications::record_email;
 use crate::AppState;
+use uuid::Uuid;
 
 #[derive(Deserialize)]
 pub struct DelegateRegisterReq {
@@ -24,7 +26,8 @@ pub struct DelegateRegisterReq {
     pub participation_mode: String, // "individual" | "team"
     pub team_join_code: Option<String>,
     pub phone: String,
-    pub id_card: String,
+    pub id_type: Option<String>, // "china_id" | "passport" | "other" | "none"
+    pub id_card: Option<String>,
     pub email: String,
     pub first_choice_committee_id: Option<i64>,
     pub second_choice_committee_id: Option<i64>,
@@ -52,9 +55,6 @@ pub async fn register_delegate(
     }
     if req.name.trim().is_empty() || req.school.trim().is_empty() || req.phone.trim().is_empty() {
         return Err(AppError::bad_request("Name, school, and phone are required"));
-    }
-    if req.id_card.trim().len() < 8 {
-        return Err(AppError::bad_request("Valid ID card number is required"));
     }
     if req.password.len() < 6 {
         return Err(AppError::bad_request("Password must be at least 6 characters"));
@@ -86,7 +86,56 @@ pub async fn register_delegate(
     let now = Utc::now().to_rfc3339();
 
     let mut conn = state.db.lock().unwrap();
+    let require_id: bool = conn
+        .query_row(
+            "SELECT require_id_number FROM conference_settings WHERE id = 1",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(1)
+        == 1;
+
+    let raw_id_card = req.id_card.as_deref().unwrap_or("").trim();
+    let (id_type, enc_id_card, id_card_hash) = if raw_id_card.is_empty() {
+        if require_id {
+            return Err(AppError::bad_request(
+                "Identity document number is required for this conference (本次会议要求填写证件号)",
+            ));
+        }
+        (
+            "none".to_string(),
+            format!("exempt:{}", Uuid::new_v4().simple()),
+            String::new(),
+        )
+    } else {
+        let itype = req
+            .id_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "none")
+            .unwrap_or("china_id")
+            .to_string();
+        let normalized = validate_identity_document(&itype, raw_id_card)
+            .map_err(AppError::bad_request)?;
+        let enc = state.cipher.encrypt(&normalized)?;
+        let bidx = state.cipher.blind_index(&itype, &normalized);
+        (itype, enc, bidx)
+    };
+
     let tx = conn.transaction()?;
+
+    if !id_card_hash.is_empty() {
+        let id_exists: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM delegates WHERE id_card_hash = ?1",
+            params![id_card_hash],
+            |r| r.get(0),
+        )?;
+        if id_exists > 0 {
+            return Err(AppError::conflict(
+                "This ID / Passport number is already registered (该证件号已被注册)",
+            ));
+        }
+    }
 
     // Resolve team if team delegate
     let team_id: Option<i64> = if req.participation_mode == "team" {
@@ -127,15 +176,15 @@ pub async fn register_delegate(
 
     tx.execute(
         "INSERT INTO delegates (
-            user_id, name, gender, school, phone, id_card, delegate_type, participation_mode,
+            user_id, name, gender, school, phone, id_card, id_card_hash, id_type, delegate_type, participation_mode,
             team_id, first_choice_committee_id, second_choice_committee_id,
             student_id_photo, student_no, college, enrollment_year, internal_status,
             work_card_photo, fa_college, employee_no, fa_status
         ) VALUES (
-            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
-            ?9, ?10, ?11,
-            ?12, ?13, ?14, ?15, ?16,
-            ?17, ?18, ?19, ?20
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
+            ?11, ?12, ?13,
+            ?14, ?15, ?16, ?17, ?18,
+            ?19, ?20, ?21, ?22
         )",
         params![
             user_id,
@@ -143,7 +192,9 @@ pub async fn register_delegate(
             req.gender.trim(),
             req.school.trim(),
             req.phone.trim(),
-            req.id_card.trim(),
+            enc_id_card,
+            id_card_hash,
+            id_type,
             dtype,
             if team_id.is_some() { "team" } else { "individual" },
             team_id,
@@ -259,6 +310,9 @@ pub async fn login(
 ) -> AppResult<Response> {
     let email = req.email.trim().to_lowercase();
     let portal = req.portal.as_deref().unwrap_or("delegate");
+    state
+        .rate_limiter
+        .check_and_record(&format!("login:{portal}:{email}"))?;
     let conn = state.db.lock().unwrap();
 
     if portal == "team" {
@@ -423,6 +477,9 @@ pub async fn request_password_reset(
 ) -> AppResult<Json<Value>> {
     let email = req.email.trim().to_lowercase();
     let portal = req.portal.as_deref().unwrap_or("delegate");
+    state
+        .rate_limiter
+        .check_and_record(&format!("reset:{portal}:{email}"))?;
     let code = generate_6digit_code();
     let expires = (Utc::now() + Duration::minutes(30)).to_rfc3339();
     let conn = state.db.lock().unwrap();

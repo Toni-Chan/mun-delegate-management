@@ -18,21 +18,25 @@ Implemented against the **浙大模联代表管理系统 需求文档 ver 0.2** 
   - `super_team` (最高权限团队)
   - `admin` (管理员)
   - Every capability is stored as an individual permission that admins can customize per account.
-- **Security & Reliability**:
-  - Passwords hashed with **Argon2** (`SE-2`).
-  - National ID card numbers masked for unauthorized staff roles (`5.4.7 SE-1`).
-  - Unique DB constraints prevent duplicate ID cards (`IN-2`) and duplicate seats (`IN-1`), with transactional seat allocation (`RO-1`).
+- **Security, Privacy & Reliability**:
+  - Passwords hashed with **Argon2** (`SE-2`), plus sliding-window brute-force rate limiting on login & password reset endpoints and hardened security response headers (`X-Content-Type-Options`, `X-Frame-Options: SAMEORIGIN`, `Referrer-Policy`, `Cache-Control: no-store` on `/api/*`).
+  - **National ID / Passport Protection**: Encrypted at rest with **AES-256-GCM** using a separate key (`ID_CARD_ENCRYPTION_KEY` or `data/.id_key`, excluded from DB backups) paired with a keyed **HMAC-SHA256 blind index** for duplicate detection without storing plaintext IDs. Masked everywhere by default; only `delegate_control`, `super_team`, and `admin` can perform audited on-demand reveal (`Security.RevealIdCard`).
+  - **International ID Flexibility**: Supports Chinese National ID (with automatic GB 11643-1999 18-digit checksum & birth-date validation), Passport, Other ID, and a conference-wide `require_id_number` toggle to disable ID collection when lodging doesn't require it.
+  - Unique DB constraints prevent duplicate IDs (`IN-2`), duplicate seats (`IN-1`), and duplicate active admission fee / special event orders, with transactional seat allocation (`RO-1`).
+  - Admin accounts are protected against deletion/deactivation; admins can batch-deactivate non-admin accounts or reset the entire system to a fresh exemplary state leaving only the admin account.
   - Immutable **Audit Log** (`SE-3`) recording actor, action, target, and timestamp.
-  - 5 MB single-file upload guard (`PE-4`).
+  - 5 MB single-file upload guard (`PE-4`) for delegate files (25 MB for Photoshop `.psd` templates).
 
-### 2. Academic Testing & Allocation
-- **Round 1**: Download test prompt, submit before deadline, academic review notes, assign committee, email/SMS notifications, Excel `.xlsx` export.
-- **Round 2 (per-committee configurable)**:
-  - `written`: Download & upload Round 2 written prompt/response.
-  - `interview`: Book up to **3 time slots in 15-minute increments**, Dais receives notification, confirms a slot, conducts interview, and assigns seat.
-  - `none`: Direct seat allocation.
-  - Selecting **Observer** seat automatically converts the delegate's role to `observer`.
-  - Dedicated priority view surfacing delegates who submitted Round 2 tests or booked interviews.
+### 2. Academic Testing, Split-Screen Paper Grading & Allocation
+- **Split-Screen Paper Grading Workbench**: Dais and Academic staff view each delegate's submitted Round 1 / Round 2 documents inline (embedded PDF, image, or text viewer) right beside the evaluation and committee/seat allocation panel, with a **"Save & Next Delegate"** flow.
+- **Committee Dais Autonomy**: Dais members can view/edit delegates (without exposing National IDs), edit their own committee's details & prompts, and add or remove seats/positions — while Conference Basic Information stays restricted strictly to Super Team and Admin.
+- **Round 1 & Round 2**: Supports written test, 15-minute interview booking (up to 3 slots), and direct seat allocation, plus Observer seat auto-conversion.
+
+### 3. Conference Print Studio (Placards, Badges) & CSV Exports
+- **Built-in Default Photoshop (`.psd`) Templates**: Downloadable B4 landscape horizontally folded double-sided placard `.psd` (top half rotated 180° so both sides stand upright when folded) and 90×130mm lanyard badge `.psd`, complete with named key layers (`{{COUNTRY}}`, `{{COMMITTEE}}`, `{{CONFERENCE}}`, `{{COUNTRY_BACK}}`, `{{COMMITTEE_BACK}}`, `{{NAME}}`, `{{SEAT}}`, `{{SCHOOL}}`, `{{ROLE}}`, `{{REG_NO}}`).
+- **Custom Photoshop `.psd` Upload**: Upload customized `.psd` (or `.png`/`.jpg`) templates per conference or per committee; layer coordinates are auto-detected from matching key names.
+- **Batch Print Generation**: Generate all conference or committee placards & badges as print-ready multi-page **PDF** (exact physical B4 / badge dimensions) or **PNG ZIP** archive, with live PNG preview.
+- **Conference CSV Exports**: Download UTF-8 BOM `delegates.csv` and `countries.csv` (with `voting_rights` column for external speaking-order and voting systems).
 
 ### 3. Payments, Refunds & Special Services
 - Itemized payment orders: Conference Fee (auto-priced by delegate type), Hotel Accommodation (per-night rate), and Special Services (auto-enrolls upon payment confirmation).

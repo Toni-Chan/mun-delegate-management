@@ -102,7 +102,12 @@ function renderChrome() {
   } else if (state.me.account_kind === 'management') {
     items.push(['management', 'nav.management']);
     const perms = new Set(state.me.permissions || []);
-    if (perms.has('edit_conference') || perms.has('manage_accounts') || perms.has('update_system')) {
+    if (
+      perms.has('edit_conference') ||
+      perms.has('edit_committee') ||
+      perms.has('manage_accounts') ||
+      perms.has('update_system')
+    ) {
       items.push(['admin', 'nav.admin']);
     }
   }

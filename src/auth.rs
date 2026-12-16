@@ -24,6 +24,7 @@ pub const PERM_VERIFY_PAYMENT: &str = "verify_payment";
 pub const PERM_PROCESS_REFUND: &str = "process_refund";
 pub const PERM_DROP_DELEGATE: &str = "drop_delegate";
 pub const PERM_MANAGE_SPECIAL: &str = "manage_special_services";
+pub const PERM_EDIT_COMMITTEE: &str = "edit_committee";
 pub const PERM_EDIT_CONFERENCE: &str = "edit_conference";
 pub const PERM_MANAGE_ACCOUNTS: &str = "manage_accounts";
 pub const PERM_FORCE_LOGIN: &str = "force_login";
@@ -41,6 +42,7 @@ pub const ALL_PERMISSIONS: &[&str] = &[
     PERM_PROCESS_REFUND,
     PERM_DROP_DELEGATE,
     PERM_MANAGE_SPECIAL,
+    PERM_EDIT_COMMITTEE,
     PERM_EDIT_CONFERENCE,
     PERM_MANAGE_ACCOUNTS,
     PERM_FORCE_LOGIN,
@@ -51,6 +53,8 @@ pub fn default_permissions_for_role(role: &str) -> Vec<String> {
     let perms: &[&str] = match role {
         "dais" => &[
             PERM_VIEW_DELEGATES,
+            PERM_EDIT_DELEGATES,
+            PERM_EDIT_COMMITTEE,
             PERM_ASSIGN_COMMITTEE,
             PERM_ASSIGN_SEAT,
         ],
@@ -82,6 +86,8 @@ pub fn default_permissions_for_role(role: &str) -> Vec<String> {
             PERM_PROCESS_REFUND,
             PERM_DROP_DELEGATE,
             PERM_MANAGE_SPECIAL,
+            PERM_EDIT_COMMITTEE,
+            PERM_EDIT_CONFERENCE,
             PERM_FORCE_LOGIN,
         ],
         "admin" => ALL_PERMISSIONS,
@@ -142,10 +148,17 @@ impl AuthContext {
     }
 
     pub fn can_view_id_card(&self) -> bool {
-        // SRS 5.4.7 SE-1: Only delegate_control, super_team, and admin can see full ID cards
-        self.has_perm(PERM_EDIT_DELEGATES)
-            || self.has_perm(PERM_FORCE_LOGIN)
-            || self.has_perm(PERM_MANAGE_ACCOUNTS)
+        // SRS 5.4.7 SE-1: Strictly restricted to delegate_control, super_team, and admin (never dais/finance/academic)
+        self.account_kind == "management"
+            && matches!(
+                self.mgmt_role.as_deref(),
+                Some("delegate_control" | "super_team" | "admin")
+            )
+    }
+
+    pub fn can_edit_conference_basic_info(&self) -> bool {
+        self.has_perm(PERM_EDIT_CONFERENCE)
+            && matches!(self.mgmt_role.as_deref(), Some("super_team" | "admin"))
     }
 
     pub fn is_management(&self) -> bool {

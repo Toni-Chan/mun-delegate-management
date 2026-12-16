@@ -12,6 +12,8 @@ pub struct AppConfig {
     pub sms_253_account: String,
     pub sms_253_password: String,
     pub seed_demo_data: bool,
+    pub id_card_encryption_key: Option<String>,
+    pub font_path: Option<PathBuf>,
 }
 
 impl AppConfig {
@@ -37,6 +39,13 @@ impl AppConfig {
             seed_demo_data: env::var("SEED_DEMO_DATA")
                 .map(|v| v.to_lowercase() != "false")
                 .unwrap_or(true),
+            id_card_encryption_key: env::var("ID_CARD_ENCRYPTION_KEY")
+                .ok()
+                .filter(|s| !s.trim().is_empty()),
+            font_path: env::var("FONT_PATH")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from),
         }
     }
 }

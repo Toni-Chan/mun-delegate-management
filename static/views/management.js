@@ -1,4 +1,4 @@
-import { apiRequest, closeModal, esc, formatCountdown, openModal, toast } from '../api.js';
+import { apiRequest, closeModal, esc, formatCountdown, openModal, toast, uploadTemplate } from '../api.js';
 import { i18n } from '../i18n.js';
 
 let activeTab = 'overview';
@@ -20,6 +20,7 @@ export async function renderManagementView(root, state) {
   if (has('assign_seat')) tabs.push(['round2', 'mgmt.tab.round2', true]);
   if (has('view_payments')) tabs.push(['payments', 'mgmt.tab.payments', true]);
   if (has('manage_special_services')) tabs.push(['special', 'mgmt.tab.special', true]);
+  if (has('view_delegates')) tabs.push(['print', 'mgmt.tab.print', true]);
   tabs.push(['sms', 'mgmt.tab.sms', true]);
 
   if (!tabs.some((t) => t[0] === activeTab)) activeTab = 'overview';
@@ -53,6 +54,7 @@ export async function renderManagementView(root, state) {
     else if (activeTab === 'round2') await renderRound2(body, state);
     else if (activeTab === 'payments') await renderPayments(body, perms);
     else if (activeTab === 'special') await renderSpecialRoster(body);
+    else if (activeTab === 'print') await renderPrintAndCsvCenter(body, state, perms);
     else if (activeTab === 'sms') await renderSmsPanel(body, state);
   } catch (err) {
     body.innerHTML = `<div class="notice-box danger">${esc(err.message)}</div>`;
@@ -154,7 +156,18 @@ async function renderDelegates(body, state, dropped, perms) {
                     <td>#${d.reg_no} ${d.drop_requested ? '<span class="badge badge-danger">Drop Req</span>' : ''}</td>
                     <td><strong>${esc(d.name)}</strong> (${esc(d.gender)})${d.pending_email ? `<br/><span class="badge badge-warn">Email→${esc(d.pending_email)}</span>` : ''}</td>
                     <td>${esc(d.school)}${d.team_name ? `<br/><span class="badge badge-info">${esc(d.team_name)}</span>` : ''}</td>
-                    <td style="font-size:0.8rem;">${esc(d.email)}<br/>${esc(d.phone)}<br/>ID: <code>${esc(d.id_card)}</code></td>
+                    <td style="font-size:0.8rem;">
+                      ${esc(d.email)}<br/>${esc(d.phone)}<br/>
+                      ${
+                        d.id_card
+                          ? `ID (${esc(d.id_type || 'china_id')}): <code id="id-cell-${d.user_id}">${esc(d.id_card)}</code> ${
+                              d.can_reveal_id_card
+                                ? `<button class="btn btn-outline btn-sm reveal-id-btn" data-uid="${d.user_id}" style="padding:1px 6px;font-size:0.72rem;">Reveal</button>`
+                                : ''
+                            }`
+                          : '<span style="color:var(--muted);">ID: N/A</span>'
+                      }
+                    </td>
                     <td>${esc(d.delegate_type)}</td>
                     <td>${esc(d.assigned_committee_name || '—')}${d.assigned_seat_label ? `<br/><span class="badge badge-success">${esc(d.assigned_seat_label)}</span>` : ''}</td>
                     <td>¥${Number(d.paid_total).toFixed(0)} / <span style="color:var(--muted);">¥${Number(d.pending_total).toFixed(0)}</span></td>
@@ -191,6 +204,22 @@ async function renderDelegates(body, state, dropped, perms) {
     });
   });
 
+  body.querySelectorAll('.reveal-id-btn').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      try {
+        const res = await apiRequest(`/mgmt/delegates/${btn.dataset.uid}/reveal-id-card`, {
+          method: 'POST',
+        });
+        const cell = body.querySelector(`#id-cell-${btn.dataset.uid}`);
+        if (cell) cell.textContent = res.id_card || 'N/A';
+        btn.remove();
+        toast('Decrypted ID revealed (recorded in audit log)', 'info');
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    });
+  });
+
   body.querySelectorAll('.edit-del').forEach((btn) => {
     btn.addEventListener('click', () => {
       const d = list.find((x) => x.user_id === Number(btn.dataset.uid));
@@ -203,7 +232,16 @@ async function renderDelegates(body, state, dropped, perms) {
           <div class="form-group"><label>School</label><input id="ed-school" value="${esc(d.school)}" /></div>
           <div class="form-group"><label>Phone</label><input id="ed-phone" value="${esc(d.phone)}" /></div>
           <div class="form-group"><label>Email</label><input id="ed-email" value="${esc(d.email)}" /></div>
-          <div class="form-group"><label>ID Card</label><input id="ed-idcard" value="${esc(d.id_card)}" /></div>
+          ${
+            d.can_reveal_id_card
+              ? `<div class="form-group"><label>ID Type</label>
+                  <select id="ed-idtype">
+                    ${['china_id', 'passport', 'other'].map((t) => `<option value="${t}" ${(d.id_type || 'china_id') === t ? 'selected' : ''}>${t}</option>`).join('')}
+                  </select>
+                </div>
+                <div class="form-group"><label>New ID / Passport (leave masked to keep unchanged)</label><input id="ed-idcard" value="${esc(d.id_card)}" /></div>`
+              : ''
+          }
           <div class="form-group"><label>Type</label>
             <select id="ed-type">
               ${['normal', 'internal', 'observer', 'faculty_advisor'].map((t) => `<option value="${t}" ${d.delegate_type === t ? 'selected' : ''}>${t}</option>`).join('')}
@@ -224,7 +262,8 @@ async function renderDelegates(body, state, dropped, perms) {
               school: m.querySelector('#ed-school').value,
               phone: m.querySelector('#ed-phone').value,
               email: m.querySelector('#ed-email').value,
-              id_card: m.querySelector('#ed-idcard').value,
+              id_type: m.querySelector('#ed-idtype')?.value || null,
+              id_card: m.querySelector('#ed-idcard')?.value || null,
               delegate_type: m.querySelector('#ed-type').value,
               approve_pending_email: !!m.querySelector('#ed-approve-email')?.checked,
             },
@@ -362,6 +401,35 @@ async function renderVerification(body, perms) {
   });
 }
 
+/** Helper to render embedded document viewer (PDF iframe, image, inline text, or download fallback) for Item 8 */
+async function mountDocumentViewer(paneEl, url, label) {
+  if (!url) {
+    paneEl.innerHTML = `<div class="doc-viewer-empty"><div><strong>${esc(label)}</strong><br/>No document uploaded yet (该代表尚未上传文件).</div></div>`;
+    return;
+  }
+  const lower = url.toLowerCase();
+  if (lower.endsWith('.pdf')) {
+    paneEl.innerHTML = `<iframe class="doc-viewer-frame" src="${esc(url)}#view=FitH" title="${esc(label)}"></iframe>`;
+  } else if (/\.(png|jpg|jpeg|gif|webp)$/.test(lower)) {
+    paneEl.innerHTML = `<div style="padding:12px;text-align:center;background:#fff;height:540px;overflow:auto;"><img src="${esc(url)}" style="max-width:100%;height:auto;border-radius:6px;" alt="${esc(label)}" /></div>`;
+  } else if (/\.(txt|md|csv)$/.test(lower)) {
+    paneEl.innerHTML = `<pre class="doc-viewer-text">Loading document...</pre>`;
+    try {
+      const res = await fetch(url);
+      const txt = await res.text();
+      paneEl.querySelector('pre').textContent = txt;
+    } catch (_) {
+      paneEl.innerHTML = `<div class="doc-viewer-empty"><a class="btn btn-primary" href="${esc(url)}" target="_blank">Open / Download Document</a></div>`;
+    }
+  } else {
+    paneEl.innerHTML = `<div class="doc-viewer-empty"><div>
+      <p><strong>${esc(label)}</strong></p>
+      <p style="font-size:0.86rem;">Browser inline preview is supported directly for PDF, images, and text files. For Word (.doc/.docx) documents, open or download below while grading:</p>
+      <a class="btn btn-primary btn-sm" href="${esc(url)}" target="_blank">Open / Download Document (下载查看)</a>
+    </div></div>`;
+  }
+}
+
 async function renderRound1(body, state) {
   const res = await apiRequest(`/mgmt/delegates?dropped=false&sort_by=${sortBy}&sort_dir=${sortDir}`);
   const list = (res.delegates || []).filter(
@@ -388,7 +456,7 @@ async function renderRound1(body, state) {
           </tr>
           ${list
             .map(
-              (d) => `
+              (d, idx) => `
               <tr>
                 <td>#${d.reg_no}</td>
                 <td><strong>${esc(d.name)}</strong><br/><span style="color:var(--muted);">${esc(d.school)} · ${esc(d.phone)}</span></td>
@@ -396,7 +464,7 @@ async function renderRound1(body, state) {
                 <td>${d.round1_file_path ? `<a class="btn btn-outline btn-sm" href="${esc(d.round1_file_path)}" target="_blank">Download</a>` : '<span class="badge badge-warn">Not uploaded</span>'}</td>
                 <td>${d.assigned_committee_name ? `<span class="badge badge-success">${esc(d.assigned_committee_name)}</span>` : '<span class="badge badge-warn">Unassigned</span>'}</td>
                 <td style="max-width:220px;font-size:0.82rem;">${esc(d.round1_review || '—')}</td>
-                <td><button class="btn btn-primary btn-sm alloc-comm" data-uid="${d.user_id}">Allocate / 分配委员会</button></td>
+                <td><button class="btn btn-primary btn-sm alloc-comm" data-idx="${idx}">Grade & Allocate / 阅卷并分配</button></td>
               </tr>`
             )
             .join('')}
@@ -405,44 +473,75 @@ async function renderRound1(body, state) {
     </div>
   `;
 
-  body.querySelectorAll('.alloc-comm').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const d = list.find((x) => x.user_id === Number(btn.dataset.uid));
-      const m = openModal(
-        `Allocate Committee — ${d.name} (${d.school})`,
-        `
-        <p style="font-size:0.86rem;">Phone: ${esc(d.phone)} · Email: ${esc(d.email)}</p>
-        ${d.round1_file_path ? `<p><a class="btn btn-outline btn-sm" href="${esc(d.round1_file_path)}" target="_blank">Download Round 1 Test</a></p>` : ''}
-        <div class="form-group">
-          <label>Assign Committee / 分配委员会</label>
-          <select id="ac-cid">
-            ${committees.map((c) => `<option value="${c.id}" ${(d.assigned_committee_id || d.first_choice_committee_id) === c.id ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}
-          </select>
+  const openR1Workbench = (idx) => {
+    const d = list[idx];
+    if (!d) return;
+    const hasNext = idx + 1 < list.length;
+    const m = openModal(
+      `Paper Grading & Committee Allocation — #${d.reg_no} ${d.name} (${idx + 1}/${list.length})`,
+      `
+      <div class="grading-split">
+        <div class="doc-pane">
+          <div class="doc-pane-bar">
+            <strong>Round 1 Submission / 第一轮学测文档</strong>
+            ${d.round1_file_path ? `<a class="btn btn-outline btn-sm" href="${esc(d.round1_file_path)}" target="_blank">Open in New Tab ↗</a>` : ''}
+          </div>
+          <div id="r1-doc-viewer"></div>
         </div>
-        <div class="form-group">
-          <label>Academic Evaluation / 审阅意见</label>
-          <textarea id="ac-rev">${esc(d.round1_review || '')}</textarea>
+        <div>
+          <div class="notice-box" style="margin-bottom:12px;">
+            <strong>${esc(d.name)}</strong> (${esc(d.gender)}) · ${esc(d.school)}<br/>
+            <span style="font-size:0.82rem;">Phone: ${esc(d.phone)} · Email: ${esc(d.email)}</span><br/>
+            <span style="font-size:0.82rem;">1st Choice: <strong>${esc(d.first_choice_committee_name || '—')}</strong> · 2nd Choice: <strong>${esc(d.second_choice_committee_name || '—')}</strong></span>
+          </div>
+          <div class="form-group">
+            <label>Assign Committee / 分配委员会</label>
+            <select id="ac-cid">
+              ${committees.map((c) => `<option value="${c.id}" ${(d.assigned_committee_id || d.first_choice_committee_id) === c.id ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}
+            </select>
+          </div>
+          <div class="form-group">
+            <label>Academic Evaluation / 阅卷审阅意见</label>
+            <textarea id="ac-rev" style="min-height:150px;">${esc(d.round1_review || '')}</textarea>
+          </div>
+          <div class="inline-row" style="margin-top:12px;">
+            <button class="btn btn-primary" id="ac-submit">Save & Notify / 提交并通知</button>
+            ${hasNext ? `<button class="btn btn-gold" id="ac-submit-next">Save & Next Delegate →</button>` : ''}
+          </div>
         </div>
-        <button class="btn btn-primary" id="ac-submit">Confirm Allocation & Notify / 提交并通知代表</button>
-        `
-      );
-      m.querySelector('#ac-submit').addEventListener('click', async () => {
-        try {
-          await apiRequest(`/mgmt/delegates/${d.user_id}/allocate-committee`, {
-            method: 'POST',
-            body: {
-              committee_id: Number(m.querySelector('#ac-cid').value),
-              review: m.querySelector('#ac-rev').value,
-            },
-          });
-          closeModal();
-          toast('Committee allocated & notification sent', 'success');
+      </div>
+      `,
+      { wide: true }
+    );
+    mountDocumentViewer(m.querySelector('#r1-doc-viewer'), d.round1_file_path, 'Round 1 Academic Test');
+
+    const saveR1 = async (goNext) => {
+      try {
+        await apiRequest(`/mgmt/delegates/${d.user_id}/allocate-committee`, {
+          method: 'POST',
+          body: {
+            committee_id: Number(m.querySelector('#ac-cid').value),
+            review: m.querySelector('#ac-rev').value,
+          },
+        });
+        toast(`Committee allocated for ${d.name}`, 'success');
+        if (goNext && hasNext) {
+          openR1Workbench(idx + 1);
           renderRound1(body, state);
-        } catch (err) {
-          toast(err.message, 'error');
+        } else {
+          closeModal();
+          renderRound1(body, state);
         }
-      });
-    });
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    };
+    m.querySelector('#ac-submit').addEventListener('click', () => saveR1(false));
+    m.querySelector('#ac-submit-next')?.addEventListener('click', () => saveR1(true));
+  };
+
+  body.querySelectorAll('.alloc-comm').forEach((btn) => {
+    btn.addEventListener('click', () => openR1Workbench(Number(btn.dataset.idx)));
   });
 }
 
@@ -480,7 +579,7 @@ async function renderRound2(body, state) {
             <th>Reg#</th>
             <th>Delegate</th>
             <th>Committee (R2 Mode)</th>
-            <th>R2 Submission / Interview Slots</th>
+            <th>R1 / R2 Files & Interview Slots</th>
             <th>Assigned Seat</th>
             <th>Action</th>
           </tr>
@@ -488,13 +587,16 @@ async function renderRound2(body, state) {
             list.length
               ? list
                   .map(
-                    (d) => `
+                    (d, idx) => `
                   <tr>
                     <td>#${d.reg_no}</td>
                     <td><strong>${esc(d.name)}</strong><br/><span style="color:var(--muted);">${esc(d.school)} · ${esc(d.phone)}</span></td>
                     <td>${esc(d.assigned_committee_name || '—')} <span class="badge badge-info">${esc(d.assigned_committee_round2_type || 'none')}</span></td>
                     <td>
-                      ${d.round2_file_path ? `<a class="btn btn-outline btn-sm" href="${esc(d.round2_file_path)}" target="_blank">R2 File</a>` : ''}
+                      <div class="inline-row" style="margin-bottom:4px;">
+                        ${d.round1_file_path ? `<a class="btn btn-outline btn-sm" href="${esc(d.round1_file_path)}" target="_blank">R1</a>` : ''}
+                        ${d.round2_file_path ? `<a class="btn btn-outline btn-sm" href="${esc(d.round2_file_path)}" target="_blank">R2</a>` : ''}
+                      </div>
                       ${(d.interview_slots || [])
                         .map(
                           (sl) =>
@@ -507,7 +609,7 @@ async function renderRound2(body, state) {
                         .join('')}
                     </td>
                     <td>${d.assigned_seat_label ? `<span class="badge badge-success">${esc(d.assigned_seat_label)}</span>` : '<span class="badge badge-warn">Pending</span>'}</td>
-                    <td><button class="btn btn-primary btn-sm alloc-seat" data-uid="${d.user_id}" data-cid="${d.assigned_committee_id}">Assign Seat / 分配席位</button></td>
+                    <td><button class="btn btn-primary btn-sm alloc-seat" data-idx="${idx}">Grade & Assign Seat / 阅卷并分席</button></td>
                   </tr>`
                   )
                   .join('')
@@ -539,57 +641,124 @@ async function renderRound2(body, state) {
     });
   });
 
-  body.querySelectorAll('.alloc-seat').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      const uid = Number(btn.dataset.uid);
-      const targetCid = Number(btn.dataset.cid);
-      const d = list.find((x) => x.user_id === uid);
-      try {
-        const seatRes = await apiRequest(`/mgmt/committees/${targetCid}/seats`);
-        const seats = seatRes.seats || [];
-        const availableSeats = seats.filter(
-          (s) => s.role_type !== 'observer' && (!s.assigned_delegate_id || s.assigned_delegate_id === uid)
-        );
-        const m = openModal(
-          `Assign Seat — ${d.name} (${d.assigned_committee_name})`,
-          `
-          <p style="font-size:0.86rem;">School: ${esc(d.school)} · Phone: ${esc(d.phone)}</p>
-          <div class="form-group">
-            <label>Select Seat / 选择席位</label>
-            <select id="as-seat">
-              ${availableSeats.map((s) => `<option value="${s.id}" ${d.assigned_seat_id === s.id ? 'selected' : ''}>${esc(s.seat_label)}</option>`).join('')}
-              <option value="OBSERVER">观察员 / Observer (auto-converts role / 自动转为观察员)</option>
-            </select>
+  const openR2Workbench = async (idx) => {
+    const d = list[idx];
+    if (!d) return;
+    if (!d.assigned_committee_id) {
+      return toast('Assign a committee in Round 1 first', 'error');
+    }
+    const hasNext = idx + 1 < list.length;
+    try {
+      const seatRes = await apiRequest(`/mgmt/committees/${d.assigned_committee_id}/seats`);
+      const seats = seatRes.seats || [];
+      const availableSeats = seats.filter(
+        (s) => s.role_type !== 'observer' && (!s.assigned_delegate_id || s.assigned_delegate_id === d.user_id)
+      );
+      const defaultDocTab = d.round2_file_path ? 'r2' : 'r1';
+      const m = openModal(
+        `Paper Grading & Seat Allocation — #${d.reg_no} ${d.name} (${idx + 1}/${list.length})`,
+        `
+        <div class="grading-split">
+          <div class="doc-pane">
+            <div class="doc-pane-bar">
+              <div class="inline-row">
+                <button type="button" class="btn ${defaultDocTab === 'r2' ? 'btn-primary' : 'btn-outline'} btn-sm doc-tab-btn" data-doc="r2">Round 2 Paper / 二轮答卷</button>
+                <button type="button" class="btn ${defaultDocTab === 'r1' ? 'btn-primary' : 'btn-outline'} btn-sm doc-tab-btn" data-doc="r1">Round 1 Paper / 一轮答卷</button>
+              </div>
+              <a id="doc-open-ext" class="btn btn-outline btn-sm" href="${esc(defaultDocTab === 'r2' ? d.round2_file_path : d.round1_file_path)}" target="_blank">Open in New Tab ↗</a>
+            </div>
+            <div id="r2-doc-viewer"></div>
           </div>
-          <div class="form-group">
-            <label>Interview / Written Evaluation / 审阅意见</label>
-            <textarea id="as-rev">${esc(d.round2_review || '')}</textarea>
+
+          <div>
+            <div class="notice-box" style="margin-bottom:10px;">
+              <strong>${esc(d.name)}</strong> (${esc(d.school)})<br/>
+              <span style="font-size:0.82rem;">Committee: <strong>${esc(d.assigned_committee_name)}</strong> · Phone: ${esc(d.phone)}</span><br/>
+              ${d.round1_review ? `<span style="font-size:0.8rem;color:var(--muted);"><strong>R1 Review:</strong> ${esc(d.round1_review)}</span>` : ''}
+            </div>
+            ${
+              (d.interview_slots || []).length
+                ? `<div class="notice-box gold" style="margin-bottom:10px;">
+                    <strong>Interview Slots / 面试预约时段:</strong>
+                    ${d.interview_slots
+                      .map(
+                        (sl) =>
+                          `<div style="font-size:0.82rem;margin-top:4px;">${esc(sl.start_time.replace('T', ' '))} → ${esc(sl.end_time.slice(11))} <span class="badge ${sl.status === 'confirmed' ? 'badge-success' : 'badge-warn'}">${esc(sl.status)}</span></div>`
+                      )
+                      .join('')}
+                  </div>`
+                : ''
+            }
+            <div class="form-group">
+              <label>Assign Seat / 分配席位 (${availableSeats.length} open)</label>
+              <select id="as-seat">
+                ${availableSeats.map((s) => `<option value="${s.id}" ${d.assigned_seat_id === s.id ? 'selected' : ''}>${esc(s.seat_label)}</option>`).join('')}
+                <option value="OBSERVER">观察员 / Observer (auto-converts role / 自动转为观察员)</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label>Interview / Written Evaluation / 阅卷与面试意见</label>
+              <textarea id="as-rev" style="min-height:140px;">${esc(d.round2_review || '')}</textarea>
+            </div>
+            <div class="inline-row" style="margin-top:12px;">
+              <button class="btn btn-primary" id="as-submit">Save Seat & Notify / 提交并通知</button>
+              ${hasNext ? `<button class="btn btn-gold" id="as-submit-next">Save & Next Delegate →</button>` : ''}
+            </div>
           </div>
-          <button class="btn btn-primary" id="as-submit">Confirm Seat & Notify / 提交并通知代表</button>
-          `
-        );
-        m.querySelector('#as-submit').addEventListener('click', async () => {
-          try {
-            const val = m.querySelector('#as-seat').value;
-            const payload =
-              val === 'OBSERVER'
-                ? { assign_as_observer: true, review: m.querySelector('#as-rev').value }
-                : { seat_id: Number(val), assign_as_observer: false, review: m.querySelector('#as-rev').value };
-            await apiRequest(`/mgmt/delegates/${uid}/allocate-seat`, {
-              method: 'POST',
-              body: payload,
-            });
-            closeModal();
-            toast('Seat assigned & delegate notified!', 'success');
-            renderRound2(body, state);
-          } catch (err) {
-            toast(err.message, 'error');
-          }
+        </div>
+        `,
+        { wide: true }
+      );
+
+      const loadDoc = (which) => {
+        const url = which === 'r2' ? d.round2_file_path : d.round1_file_path;
+        const label = which === 'r2' ? 'Round 2 Academic Paper' : 'Round 1 Academic Paper';
+        const extLink = m.querySelector('#doc-open-ext');
+        extLink.href = url || '#';
+        extLink.classList.toggle('hidden', !url);
+        m.querySelectorAll('.doc-tab-btn').forEach((b) => {
+          b.classList.toggle('btn-primary', b.dataset.doc === which);
+          b.classList.toggle('btn-outline', b.dataset.doc !== which);
         });
-      } catch (err) {
-        toast(err.message, 'error');
-      }
-    });
+        mountDocumentViewer(m.querySelector('#r2-doc-viewer'), url, label);
+      };
+      m.querySelectorAll('.doc-tab-btn').forEach((b) =>
+        b.addEventListener('click', () => loadDoc(b.dataset.doc))
+      );
+      loadDoc(defaultDocTab);
+
+      const saveSeat = async (goNext) => {
+        try {
+          const val = m.querySelector('#as-seat').value;
+          const payload =
+            val === 'OBSERVER'
+              ? { assign_as_observer: true, review: m.querySelector('#as-rev').value }
+              : { seat_id: Number(val), assign_as_observer: false, review: m.querySelector('#as-rev').value };
+          await apiRequest(`/mgmt/delegates/${d.user_id}/allocate-seat`, {
+            method: 'POST',
+            body: payload,
+          });
+          toast(`Seat assigned for ${d.name}!`, 'success');
+          if (goNext && hasNext) {
+            await openR2Workbench(idx + 1);
+            renderRound2(body, state);
+          } else {
+            closeModal();
+            renderRound2(body, state);
+          }
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      };
+      m.querySelector('#as-submit').addEventListener('click', () => saveSeat(false));
+      m.querySelector('#as-submit-next')?.addEventListener('click', () => saveSeat(true));
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  };
+
+  body.querySelectorAll('.alloc-seat').forEach((btn) => {
+    btn.addEventListener('click', () => openR2Workbench(Number(btn.dataset.idx)));
   });
 }
 
@@ -716,6 +885,131 @@ async function renderSpecialRoster(body) {
       toast(res.refund_initiated ? 'Removed & refund request auto-created' : 'Removed from special service', 'success');
       renderSpecialRoster(body);
     });
+  });
+}
+
+async function renderPrintAndCsvCenter(body, state, perms) {
+  const me = state.me;
+  const committees = state.committees || [];
+  const lockedCid = me.mgmt_role === 'dais' ? me.assigned_committee_id : null;
+  const canUploadTpl = perms.has('edit_conference') || perms.has('edit_committee');
+  const selectedCid = lockedCid || Number(body.dataset.printCid || 0);
+  const cidQuery = selectedCid ? `&committee_id=${selectedCid}` : '';
+  const cidQueryOnly = selectedCid ? `?committee_id=${selectedCid}` : '';
+
+  body.innerHTML = `
+    <div class="card">
+      <div class="card-header">
+        <h3 class="card-title">Conference Print Studio & CSV Exports / 国家牌、代表证生成与 CSV 导出</h3>
+        <div class="inline-row">
+          <label style="font-size:0.84rem;font-weight:600;">Scope / 范围:</label>
+          <select id="print-cid-sel" ${lockedCid ? 'disabled' : ''} style="width:auto;">
+            ${!lockedCid ? '<option value="0">All Committees / 全部委员会</option>' : ''}
+            ${committees.map((c) => `<option value="${c.id}" ${selectedCid === c.id ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}
+          </select>
+        </div>
+      </div>
+
+      <div class="notice-box gold">
+        <strong>CSV Downloads for Conference Operations / 会场系统数据导出：</strong>
+        Export UTF-8 CSV lists of delegates and countries (including <code>voting_rights</code> for external speaking-order &amp; voting systems).
+        <div class="inline-row" style="margin-top:10px;">
+          <a class="btn btn-primary btn-sm" href="/api/mgmt/export/delegates.csv${cidQueryOnly}">Download Delegate List (.csv) / 下载代表名单 CSV</a>
+          <a class="btn btn-gold btn-sm" href="/api/mgmt/export/countries.csv${cidQueryOnly}">Download Country &amp; Voting List (.csv) / 下载国家与投票名单 CSV</a>
+        </div>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <h3 class="card-title" style="margin-bottom:8px;">B4 Folded Placards / B4 对折双面国家牌</h3>
+        <p style="font-size:0.84rem;color:var(--muted);margin-top:0;">
+          Built-in default is ISO B4 landscape (353×250mm) folded horizontally by half with both sides upright (top half rotated 180°).
+          Matching PSD layer keys: <code>{{COUNTRY}}</code>, <code>{{COMMITTEE}}</code>, <code>{{CONFERENCE}}</code>, <code>{{COUNTRY_BACK}}</code>, <code>{{COMMITTEE_BACK}}</code>.
+        </p>
+        <div class="inline-row" style="margin-bottom:12px;">
+          <a class="btn btn-outline btn-sm" href="/api/print/templates/default/placard">Download Default B4 .psd Template / 下载默认国家牌 PSD</a>
+        </div>
+        ${
+          canUploadTpl
+            ? `<div class="form-group">
+                <label>Upload Custom Photoshop (.psd) or PNG Placard Template (≤25MB)</label>
+                <div class="inline-row">
+                  <input type="file" id="tpl-placard-file" accept=".psd,.png,.jpg,.jpeg" style="flex:1;" />
+                  <button class="btn btn-outline btn-sm" id="tpl-placard-up">Upload Template / 上传模板</button>
+                </div>
+              </div>`
+            : ''
+        }
+        <div class="inline-row" style="margin-top:10px;">
+          <a class="btn btn-primary btn-sm" href="/api/print/placards?format=pdf${cidQuery}">Generate All Placards (PDF)</a>
+          <a class="btn btn-gold btn-sm" href="/api/print/placards?format=png${cidQuery}">Generate All Placards (PNG ZIP)</a>
+          <button class="btn btn-outline btn-sm" id="btn-prev-placard">Preview PNG / 预览</button>
+        </div>
+        <div id="placard-preview-box" style="margin-top:12px;"></div>
+      </div>
+
+      <div class="card">
+        <h3 class="card-title" style="margin-bottom:8px;">Conference Badges / 代表证</h3>
+        <p style="font-size:0.84rem;color:var(--muted);margin-top:0;">
+          Built-in default is 90×130mm vertical conference lanyard badge.
+          Matching PSD layer keys: <code>{{NAME}}</code>, <code>{{SEAT}}</code>, <code>{{COMMITTEE}}</code>, <code>{{SCHOOL}}</code>, <code>{{ROLE}}</code>, <code>{{REG_NO}}</code>, <code>{{CONFERENCE}}</code>.
+        </p>
+        <div class="inline-row" style="margin-bottom:12px;">
+          <a class="btn btn-outline btn-sm" href="/api/print/templates/default/badge">Download Default Badge .psd Template / 下载默认代表证 PSD</a>
+        </div>
+        ${
+          canUploadTpl
+            ? `<div class="form-group">
+                <label>Upload Custom Photoshop (.psd) or PNG Badge Template (≤25MB)</label>
+                <div class="inline-row">
+                  <input type="file" id="tpl-badge-file" accept=".psd,.png,.jpg,.jpeg" style="flex:1;" />
+                  <button class="btn btn-outline btn-sm" id="tpl-badge-up">Upload Template / 上传模板</button>
+                </div>
+              </div>`
+            : ''
+        }
+        <div class="inline-row" style="margin-top:10px;">
+          <a class="btn btn-primary btn-sm" href="/api/print/badges?format=pdf${cidQuery}">Generate All Badges (PDF)</a>
+          <a class="btn btn-gold btn-sm" href="/api/print/badges?format=png${cidQuery}">Generate All Badges (PNG ZIP)</a>
+          <button class="btn btn-outline btn-sm" id="btn-prev-badge">Preview PNG / 预览</button>
+        </div>
+        <div id="badge-preview-box" style="margin-top:12px;"></div>
+      </div>
+    </div>
+  `;
+
+  body.querySelector('#print-cid-sel').addEventListener('change', (e) => {
+    body.dataset.printCid = e.target.value;
+    renderPrintAndCsvCenter(body, state, perms);
+  });
+
+  body.querySelector('#tpl-placard-up')?.addEventListener('click', async () => {
+    try {
+      const f = body.querySelector('#tpl-placard-file').files[0];
+      const res = await uploadTemplate(`/print/templates/placard${cidQueryOnly}`, f);
+      toast(`Placard template uploaded (${res.width}×${res.height}, ${res.detected_zones.length} key zones detected)`, 'success');
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+
+  body.querySelector('#tpl-badge-up')?.addEventListener('click', async () => {
+    try {
+      const f = body.querySelector('#tpl-badge-file').files[0];
+      const res = await uploadTemplate(`/print/templates/badge${cidQueryOnly}`, f);
+      toast(`Badge template uploaded (${res.width}×${res.height}, ${res.detected_zones.length} key zones detected)`, 'success');
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+
+  body.querySelector('#btn-prev-placard').addEventListener('click', () => {
+    body.querySelector('#placard-preview-box').innerHTML = `<img src="/api/print/placards?format=preview_png${cidQuery}&_=${Date.now()}" style="max-width:100%;border:1px solid var(--border);border-radius:8px;" alt="Placard Preview" />`;
+  });
+
+  body.querySelector('#btn-prev-badge').addEventListener('click', () => {
+    body.querySelector('#badge-preview-box').innerHTML = `<img src="/api/print/badges?format=preview_png${cidQuery}&_=${Date.now()}" style="max-width:260px;border:1px solid var(--border);border-radius:8px;" alt="Badge Preview" />`;
   });
 }
 

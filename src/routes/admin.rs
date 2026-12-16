@@ -11,13 +11,30 @@ use std::sync::Arc;
 
 use crate::auth::{
     authenticate, create_session, default_permissions_for_role, hash_password, log_audit,
-    make_session_cookie, ALL_PERMISSIONS, PERM_EDIT_CONFERENCE, PERM_FORCE_LOGIN,
-    PERM_MANAGE_ACCOUNTS, PERM_UPDATE_SYSTEM,
+    make_session_cookie, AuthContext, ALL_PERMISSIONS, PERM_EDIT_COMMITTEE, PERM_EDIT_CONFERENCE,
+    PERM_FORCE_LOGIN, PERM_MANAGE_ACCOUNTS, PERM_UPDATE_SYSTEM,
 };
-use crate::db::generate_seats_for_delegations;
+use crate::db::{generate_seats_for_delegations, reset_conference_settings_to_exemplary};
 use crate::error::{AppError, AppResult};
 use crate::excel::parse_spreadsheet;
 use crate::AppState;
+
+fn require_committee_edit_access(ctx: &AuthContext, committee_id: i64) -> AppResult<()> {
+    if ctx.has_perm(PERM_EDIT_CONFERENCE) {
+        return Ok(());
+    }
+    if ctx.has_perm(PERM_EDIT_COMMITTEE) {
+        if ctx.mgmt_role.as_deref() == Some("dais") && ctx.assigned_committee_id != Some(committee_id) {
+            return Err(AppError::forbidden(
+                "Committee Dais can only edit their own assigned committee (委员会主席团仅可编辑本委员会信息与席位)",
+            ));
+        }
+        return Ok(());
+    }
+    Err(AppError::forbidden(
+        "Missing permission to edit committee details (缺少委员会编辑权限)",
+    ))
+}
 
 #[derive(Deserialize)]
 pub struct UpdateConferenceReq {
@@ -49,9 +66,10 @@ pub struct UpdateConferenceReq {
     pub fee_observer: f64,
     pub fee_faculty_advisor: f64,
     pub fee_hotel_per_night: f64,
+    pub require_id_number: Option<bool>,
 }
 
-/// Admin.BasicInfo (SRS 3.7)
+/// Admin.BasicInfo (SRS 3.7 - strictly restricted to Super User or Admin per Item 1)
 pub async fn update_conference_settings(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -59,7 +77,13 @@ pub async fn update_conference_settings(
 ) -> AppResult<Json<Value>> {
     let conn = state.db.lock().unwrap();
     let ctx = authenticate(&conn, &headers)?;
-    ctx.require_perm(PERM_EDIT_CONFERENCE)?;
+    if !ctx.can_edit_conference_basic_info() {
+        return Err(AppError::forbidden(
+            "Only Super Team or Admin can edit conference basic information (仅最高权限团队或管理员可修改会议基本信息)",
+        ));
+    }
+
+    let req_id_flag = if req.require_id_number.unwrap_or(true) { 1 } else { 0 };
 
     conn.execute(
         "UPDATE conference_settings SET
@@ -72,7 +96,8 @@ pub async fn update_conference_settings(
             alipay_qr_path = ?17, alipay_email = ?18, alipay_name = ?19,
             cash_address = ?20, cash_recipient = ?21, cash_postal_code = ?22,
             fee_normal = ?23, fee_internal = ?24, fee_leader = ?25,
-            fee_observer = ?26, fee_faculty_advisor = ?27, fee_hotel_per_night = ?28
+            fee_observer = ?26, fee_faculty_advisor = ?27, fee_hotel_per_night = ?28,
+            require_id_number = ?29
          WHERE id = 1",
         params![
             req.title_zh,
@@ -103,6 +128,7 @@ pub async fn update_conference_settings(
             req.fee_observer,
             req.fee_faculty_advisor,
             req.fee_hotel_per_night,
+            req_id_flag,
         ],
     )?;
 
@@ -195,7 +221,7 @@ pub async fn create_committee(
     Ok(Json(json!({ "ok": true, "committee_id": cid, "seats_created": seats_created })))
 }
 
-/// Admin.BasicInfo.CommitteeInfo - Update committee
+/// Admin.BasicInfo.CommitteeInfo - Update committee (accessible by Admin, Super Team, or scoped Dais per Item 6)
 pub async fn update_committee(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -204,7 +230,7 @@ pub async fn update_committee(
 ) -> AppResult<Json<Value>> {
     let mut conn = state.db.lock().unwrap();
     let ctx = authenticate(&conn, &headers)?;
-    ctx.require_perm(PERM_EDIT_CONFERENCE)?;
+    require_committee_edit_access(&ctx, committee_id)?;
 
     let tx = conn.transaction()?;
     tx.execute(
@@ -283,7 +309,7 @@ pub struct AddDelegationsReq {
     pub delegations: Vec<String>,
 }
 
-/// Add delegations manually -> auto-generate seats according to committee mode (SRS 3.7)
+/// Add delegations manually -> auto-generate seats according to committee mode (SRS 3.7 & Item 6)
 pub async fn add_committee_delegations(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -292,7 +318,7 @@ pub async fn add_committee_delegations(
 ) -> AppResult<Json<Value>> {
     let mut conn = state.db.lock().unwrap();
     let ctx = authenticate(&conn, &headers)?;
-    ctx.require_perm(PERM_EDIT_CONFERENCE)?;
+    require_committee_edit_access(&ctx, committee_id)?;
 
     let (exec_type, delegate_mode, per_del): (String, String, i64) = conn.query_row(
         "SELECT exec_type, delegate_mode, delegates_per_delegation FROM committees WHERE id = ?1",
@@ -318,7 +344,7 @@ pub async fn add_committee_delegations(
     })))
 }
 
-/// Upload Excel/CSV delegation roster for a committee -> auto-generate seats (SRS 3.7)
+/// Upload Excel/CSV delegation roster for a committee -> auto-generate seats (SRS 3.7 & Item 6)
 pub async fn import_committee_delegations_excel(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -328,7 +354,7 @@ pub async fn import_committee_delegations_excel(
     let (actor_id, actor_email, exec_type, delegate_mode, per_del) = {
         let conn = state.db.lock().unwrap();
         let ctx = authenticate(&conn, &headers)?;
-        ctx.require_perm(PERM_EDIT_CONFERENCE)?;
+        require_committee_edit_access(&ctx, committee_id)?;
         let (et, dm, pd): (String, String, i64) = conn.query_row(
             "SELECT exec_type, delegate_mode, delegates_per_delegation FROM committees WHERE id = ?1",
             params![committee_id],
@@ -397,6 +423,100 @@ pub async fn import_committee_delegations_excel(
         "delegations": delegations,
         "seats_created": created,
     })))
+}
+
+#[derive(Deserialize)]
+pub struct AddSeatReq {
+    pub delegation_name: String,
+    pub seat_label: Option<String>,
+    pub role_type: Option<String>, // delegate | editor_in_chief | journalist | observer
+}
+
+/// Add a single position/seat to a committee (Item 6 - Dais / Super Team / Admin)
+pub async fn add_committee_seat(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(committee_id): Path<i64>,
+    Json(req): Json<AddSeatReq>,
+) -> AppResult<Json<Value>> {
+    let dname = req.delegation_name.trim();
+    if dname.is_empty() {
+        return Err(AppError::bad_request("Delegation / Country name is required"));
+    }
+    let label = req
+        .seat_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(dname);
+    let rtype = req
+        .role_type
+        .as_deref()
+        .filter(|r| matches!(*r, "delegate" | "editor_in_chief" | "journalist" | "observer"))
+        .unwrap_or("delegate");
+
+    let conn = state.db.lock().unwrap();
+    let ctx = authenticate(&conn, &headers)?;
+    require_committee_edit_access(&ctx, committee_id)?;
+
+    conn.execute(
+        "INSERT INTO seats (committee_id, delegation_name, seat_label, role_type)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![committee_id, dname, label, rtype],
+    )?;
+    let seat_id = conn.last_insert_rowid();
+    log_audit(
+        &conn,
+        "management",
+        Some(ctx.principal_id),
+        &ctx.email,
+        "Committee.AddSeat",
+        &format!("committee:{committee_id}"),
+        &format!("seat_id={seat_id}, label={label}"),
+    );
+
+    Ok(Json(json!({ "ok": true, "seat_id": seat_id, "seat_label": label })))
+}
+
+/// Remove a single position/seat from a committee (Item 6 - Dais / Super Team / Admin)
+pub async fn delete_committee_seat(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((committee_id, seat_id)): Path<(i64, i64)>,
+) -> AppResult<Json<Value>> {
+    let mut conn = state.db.lock().unwrap();
+    let ctx = authenticate(&conn, &headers)?;
+    require_committee_edit_access(&ctx, committee_id)?;
+
+    let tx = conn.transaction()?;
+    let label: String = tx
+        .query_row(
+            "SELECT seat_label FROM seats WHERE id = ?1 AND committee_id = ?2",
+            params![seat_id, committee_id],
+            |r| r.get(0),
+        )
+        .map_err(|_| AppError::not_found("Seat not found in this committee"))?;
+
+    tx.execute(
+        "UPDATE delegates SET assigned_seat_id = NULL WHERE assigned_seat_id = ?1",
+        params![seat_id],
+    )?;
+    tx.execute(
+        "DELETE FROM seats WHERE id = ?1 AND committee_id = ?2",
+        params![seat_id, committee_id],
+    )?;
+    log_audit(
+        &tx,
+        "management",
+        Some(ctx.principal_id),
+        &ctx.email,
+        "Committee.DeleteSeat",
+        &format!("committee:{committee_id}"),
+        &format!("seat_id={seat_id}, label={label}"),
+    );
+    tx.commit()?;
+
+    Ok(Json(json!({ "ok": true })))
 }
 
 #[derive(Deserialize)]
@@ -650,7 +770,7 @@ pub struct UpdatePermissionsReq {
     pub is_active: Option<bool>,
 }
 
-/// Update granular permissions / reactivate account (SRS Section 2.3 & SE-1)
+/// Update granular permissions / reactivate account (SRS Section 2.3 & SE-1, Admin protected per Item 2)
 pub async fn update_account_permissions(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -660,6 +780,34 @@ pub async fn update_account_permissions(
     let conn = state.db.lock().unwrap();
     let ctx = authenticate(&conn, &headers)?;
     ctx.require_perm(PERM_MANAGE_ACCOUNTS)?;
+
+    let existing_role: Option<String> = conn
+        .query_row(
+            "SELECT mgmt_role FROM users WHERE id = ?1",
+            params![user_id],
+            |r| r.get(0),
+        )
+        .map_err(|_| AppError::not_found("Account not found"))?;
+
+    if existing_role.as_deref() == Some("admin") {
+        if req.is_active == Some(false) {
+            return Err(AppError::forbidden(
+                "Administrator accounts cannot be deactivated (管理员账户不可停用)",
+            ));
+        }
+        if let Some(new_role) = req.role.as_deref() {
+            if new_role != "admin" {
+                return Err(AppError::forbidden(
+                    "Administrator accounts cannot be demoted (管理员角色不可降级)",
+                ));
+            }
+        }
+        if !req.permissions.iter().any(|p| p == PERM_MANAGE_ACCOUNTS) {
+            return Err(AppError::forbidden(
+                "Cannot strip manage_accounts permission from an Administrator account",
+            ));
+        }
+    }
 
     let perms_json = serde_json::to_string(&req.permissions).unwrap();
     conn.execute(
@@ -694,7 +842,7 @@ pub struct DeleteAccountsReq {
     pub user_ids: Vec<i64>,
 }
 
-/// Admin.AccountCtrl.Delete (SRS 3.7 - multi-select mark accounts inactive/unavailable)
+/// Admin.AccountCtrl.Delete (SRS 3.7 - protects ALL Admin accounts per Item 2)
 pub async fn deactivate_accounts(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -704,13 +852,33 @@ pub async fn deactivate_accounts(
     let ctx = authenticate(&conn, &headers)?;
     ctx.require_perm(PERM_MANAGE_ACCOUNTS)?;
 
+    // Item 2: Reject if any target account is an admin
+    for uid in &req.user_ids {
+        let role: Option<String> = conn
+            .query_row(
+                "SELECT mgmt_role FROM users WHERE id = ?1",
+                params![uid],
+                |r| r.get(0),
+            )
+            .ok()
+            .flatten();
+        if role.as_deref() == Some("admin") {
+            return Err(AppError::forbidden(
+                "Administrator accounts cannot be deleted or deactivated (管理员账户受保护，不可删除或停用)",
+            ));
+        }
+    }
+
     let tx = conn.transaction()?;
     let mut count = 0usize;
     for uid in &req.user_ids {
         if *uid == ctx.principal_id {
             continue;
         }
-        count += tx.execute("UPDATE users SET is_active = 0 WHERE id = ?1", params![uid])?;
+        count += tx.execute(
+            "UPDATE users SET is_active = 0 WHERE id = ?1 AND COALESCE(mgmt_role, '') != 'admin'",
+            params![uid],
+        )?;
         tx.execute(
             "DELETE FROM sessions WHERE principal_kind = 'user' AND principal_id = ?1",
             params![uid],
@@ -728,6 +896,147 @@ pub async fn deactivate_accounts(
     tx.commit()?;
 
     Ok(Json(json!({ "ok": true, "deactivated": count })))
+}
+
+#[derive(Deserialize)]
+pub struct BatchDeactivateScopeReq {
+    pub scope: String, // "delegates" | "non_admin_staff" | "all_non_admin"
+}
+
+/// Batch deactivate accounts by scope while always protecting Admin accounts (Item 3)
+pub async fn batch_deactivate_by_scope(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<BatchDeactivateScopeReq>,
+) -> AppResult<Json<Value>> {
+    let mut conn = state.db.lock().unwrap();
+    let ctx = authenticate(&conn, &headers)?;
+    ctx.require_perm(PERM_MANAGE_ACCOUNTS)?;
+
+    let tx = conn.transaction()?;
+    let deactivated = match req.scope.as_str() {
+        "delegates" => tx.execute(
+            "UPDATE users SET is_active = 0 WHERE account_kind = 'delegate' AND is_active = 1",
+            [],
+        )?,
+        "non_admin_staff" => tx.execute(
+            "UPDATE users SET is_active = 0
+             WHERE account_kind = 'management' AND COALESCE(mgmt_role, '') != 'admin' AND is_active = 1",
+            [],
+        )?,
+        "all_non_admin" => tx.execute(
+            "UPDATE users SET is_active = 0
+             WHERE COALESCE(mgmt_role, '') != 'admin' AND is_active = 1",
+            [],
+        )?,
+        _ => {
+            return Err(AppError::bad_request(
+                "Invalid scope; use delegates, non_admin_staff, or all_non_admin",
+            ));
+        }
+    };
+
+    tx.execute(
+        "DELETE FROM sessions
+         WHERE principal_kind = 'team'
+            OR (principal_kind = 'user' AND principal_id IN (SELECT id FROM users WHERE is_active = 0))",
+        [],
+    )?;
+
+    log_audit(
+        &tx,
+        "management",
+        Some(ctx.principal_id),
+        &ctx.email,
+        "Admin.AccountCtrl.BatchDeactivate",
+        &req.scope,
+        &format!("Batch deactivated {deactivated} non-admin account(s)"),
+    );
+    tx.commit()?;
+
+    Ok(Json(json!({ "ok": true, "deactivated": deactivated })))
+}
+
+#[derive(Deserialize)]
+pub struct ResetSystemReq {
+    pub confirm: String,
+}
+
+/// Reset the entire system to a fresh state: exemplary basic info and ONLY the current admin account (Item 3)
+pub async fn reset_system(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<ResetSystemReq>,
+) -> AppResult<Json<Value>> {
+    if req.confirm.trim() != "RESET" {
+        return Err(AppError::bad_request(
+            "Type RESET to confirm full system reset (请输入 RESET 以确认重置系统)",
+        ));
+    }
+
+    let mut conn = state.db.lock().unwrap();
+    let ctx = authenticate(&conn, &headers)?;
+    ctx.require_perm(PERM_UPDATE_SYSTEM)?;
+    if ctx.mgmt_role.as_deref() != Some("admin") {
+        return Err(AppError::forbidden(
+            "Only Administrator accounts can reset the system (仅管理员可执行系统重置)",
+        ));
+    }
+
+    let tx = conn.transaction()?;
+    tx.execute("DELETE FROM refund_requests", [])?;
+    tx.execute("DELETE FROM order_items", [])?;
+    tx.execute("DELETE FROM special_service_enrollments", [])?;
+    tx.execute("DELETE FROM orders", [])?;
+    tx.execute("DELETE FROM interview_slots", [])?;
+    tx.execute("DELETE FROM delegates", [])?;
+    tx.execute("DELETE FROM teams", [])?;
+    tx.execute("DELETE FROM seats", [])?;
+    tx.execute("DELETE FROM committees", [])?;
+    tx.execute("DELETE FROM special_services", [])?;
+    tx.execute("DELETE FROM notifications", [])?;
+    tx.execute(
+        "DELETE FROM sessions WHERE token != ?1",
+        params![ctx.session_token],
+    )?;
+    // Keep ONLY the active admin account
+    tx.execute(
+        "UPDATE users SET assigned_committee_id = NULL WHERE id = ?1",
+        params![ctx.principal_id],
+    )?;
+    tx.execute("DELETE FROM users WHERE id != ?1", params![ctx.principal_id])?;
+    reset_conference_settings_to_exemplary(&tx)?;
+    tx.execute("DELETE FROM audit_logs", [])?;
+    log_audit(
+        &tx,
+        "management",
+        Some(ctx.principal_id),
+        &ctx.email,
+        "Admin.ResetSystem",
+        "system",
+        "System reset to fresh exemplary state; only admin account preserved",
+    );
+    tx.commit()?;
+
+    // Clean uploaded files (keeping .gitkeep)
+    if let Ok(entries) = std::fs::read_dir(&state.config.upload_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.file_name().and_then(|n| n.to_str()) == Some(".gitkeep") {
+                continue;
+            }
+            if path.is_dir() {
+                let _ = std::fs::remove_dir_all(&path);
+            } else {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+
+    Ok(Json(json!({
+        "ok": true,
+        "message": "System reset to fresh state. Basic info is exemplary text and only the admin account exists."
+    })))
 }
 
 #[derive(Deserialize)]

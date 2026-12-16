@@ -21,7 +21,8 @@ pub async fn get_conference_info(State(state): State<Arc<AppState>>) -> AppResul
                 bank_card_no, bank_name, bank_holder,
                 alipay_qr_path, alipay_email, alipay_name,
                 cash_address, cash_recipient, cash_postal_code,
-                fee_normal, fee_internal, fee_leader, fee_observer, fee_faculty_advisor, fee_hotel_per_night
+                fee_normal, fee_internal, fee_leader, fee_observer, fee_faculty_advisor, fee_hotel_per_night,
+                require_id_number, placard_template_path, badge_template_path
          FROM conference_settings WHERE id = 1",
         [],
         |r| {
@@ -34,6 +35,9 @@ pub async fn get_conference_info(State(state): State<Arc<AppState>>) -> AppResul
                 "guide_en": r.get::<_, String>(5)?,
                 "system_version": r.get::<_, String>(6)?,
                 "maintenance_notice": r.get::<_, String>(7)?,
+                "require_id_number": r.get::<_, i64>(30)? == 1,
+                "placard_template_path": r.get::<_, String>(31)?,
+                "badge_template_path": r.get::<_, String>(32)?,
                 "deadlines": {
                     "round1_deadline": r.get::<_, String>(8)?,
                     "round2_deadline": r.get::<_, String>(9)?,
@@ -68,7 +72,8 @@ pub async fn get_conference_info(State(state): State<Arc<AppState>>) -> AppResul
 
     let mut stmt = conn.prepare(
         "SELECT id, name, topic1, topic2, delegation_count, exec_type, delegate_mode,
-                delegates_per_delegation, round2_type, round1_prompt_path, round2_prompt_path
+                delegates_per_delegation, round2_type, round1_prompt_path, round2_prompt_path,
+                placard_template_path, badge_template_path
          FROM committees ORDER BY id ASC",
     )?;
     let committees: Vec<Value> = stmt
@@ -85,6 +90,8 @@ pub async fn get_conference_info(State(state): State<Arc<AppState>>) -> AppResul
                 "round2_type": r.get::<_, String>(8)?,
                 "round1_prompt_path": r.get::<_, String>(9)?,
                 "round2_prompt_path": r.get::<_, String>(10)?,
+                "placard_template_path": r.get::<_, String>(11)?,
+                "badge_template_path": r.get::<_, String>(12)?,
             }))
         })?
         .collect::<Result<_, _>>()?;

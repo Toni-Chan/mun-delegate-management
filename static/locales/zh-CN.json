@@ -125,6 +125,7 @@
   "mgmt.tab.round2": "二轮学测与席位分配",
   "mgmt.tab.payments": "缴费与退费管理",
   "mgmt.tab.special": "特殊服务名单",
+  "mgmt.tab.print": "国家牌、代表证与 CSV",
   "mgmt.tab.sms": "253 短信推送与日志",
 
   "admin.tab.conference": "会议与费用配置",

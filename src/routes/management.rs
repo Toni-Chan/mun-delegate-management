@@ -16,6 +16,7 @@ use crate::auth::{
     PERM_VERIFY_FA, PERM_VERIFY_INTERNAL, PERM_VERIFY_PAYMENT, PERM_VIEW_DELEGATES,
     PERM_VIEW_PAYMENTS,
 };
+use crate::crypto::{validate_identity_document, SensitiveDataCipher};
 use crate::error::{AppError, AppResult};
 use crate::excel::build_xlsx;
 use crate::notifications::{record_email, record_sms, send_253_sms_if_configured};
@@ -183,6 +184,7 @@ pub struct DelegateListQuery {
 
 fn query_delegates_list(
     conn: &Connection,
+    cipher: &SensitiveDataCipher,
     ctx: &AuthContext,
     dropped: bool,
     q: Option<&str>,
@@ -191,7 +193,7 @@ fn query_delegates_list(
     sort_dir: Option<&str>,
     priority_round2: bool,
 ) -> AppResult<Vec<Value>> {
-    let can_id_card = ctx.can_view_id_card();
+    let can_reveal_id_card = ctx.can_view_id_card();
     let dir = if sort_dir.unwrap_or("asc").eq_ignore_ascii_case("desc") {
         "DESC"
     } else {
@@ -228,7 +230,8 @@ fn query_delegates_list(
                 d.assigned_seat_id, s.seat_label,
                 d.is_dropped, d.drop_requested,
                 COALESCE((SELECT SUM(oi.amount) FROM order_items oi WHERE oi.delegate_user_id = d.user_id AND oi.status = 'paid'), 0.0) AS paid_total,
-                COALESCE((SELECT SUM(oi.amount) FROM order_items oi WHERE oi.delegate_user_id = d.user_id AND oi.status = 'pending'), 0.0) AS pending_total
+                COALESCE((SELECT SUM(oi.amount) FROM order_items oi WHERE oi.delegate_user_id = d.user_id AND oi.status = 'pending'), 0.0) AS pending_total,
+                d.id_type
          FROM delegates d
          JOIN users u ON u.id = d.user_id
          LEFT JOIN teams t ON t.id = d.team_id
@@ -250,11 +253,15 @@ fn query_delegates_list(
         params![if dropped { 1 } else { 0 }, committee_filter, search, pattern],
         |r| {
             let uid: i64 = r.get(1)?;
-            let raw_id_card: String = r.get(9)?;
-            let id_card = if can_id_card {
-                raw_id_card
+            let stored_id_card: String = r.get(9)?;
+            let id_type: String = r.get(42)?;
+            // Anti-leak defense-in-depth (Item 5): ALWAYS mask ID numbers in bulk lists & exports.
+            // Authorized roles (delegate_control / super_team / admin) use audited reveal endpoint.
+            let id_card = if stored_id_card.is_empty() || stored_id_card.starts_with("exempt:") {
+                String::new()
             } else {
-                mask_id_card(&raw_id_card)
+                let plain_id = cipher.decrypt(&stored_id_card).unwrap_or(stored_id_card);
+                mask_id_card(&plain_id)
             };
             Ok((
                 uid,
@@ -268,7 +275,9 @@ fn query_delegates_list(
                     "gender": r.get::<_, String>(6)?,
                     "school": r.get::<_, String>(7)?,
                     "phone": r.get::<_, String>(8)?,
+                    "id_type": id_type,
                     "id_card": id_card,
+                    "can_reveal_id_card": can_reveal_id_card,
                     "delegate_type": r.get::<_, String>(10)?,
                     "participation_mode": r.get::<_, String>(11)?,
                     "team_id": r.get::<_, Option<i64>>(12)?,
@@ -349,6 +358,7 @@ pub async fn list_delegates(
 
     let list = query_delegates_list(
         &conn,
+        &state.cipher,
         &ctx,
         query.dropped.unwrap_or(false),
         query.q.as_deref(),
@@ -360,12 +370,57 @@ pub async fn list_delegates(
     Ok(Json(json!({ "delegates": list })))
 }
 
+/// Audited on-demand reveal of a single delegate's decrypted National ID / Passport (Item 5 & SRS 5.4.7 SE-1)
+pub async fn reveal_delegate_id_card(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(user_id): Path<i64>,
+) -> AppResult<Json<Value>> {
+    let conn = state.db.lock().unwrap();
+    let ctx = authenticate(&conn, &headers)?;
+    if !ctx.can_view_id_card() {
+        return Err(AppError::forbidden(
+            "Only Delegate Control, Super Team, or Admin may view full ID numbers (仅代表控制、最高权限团队及管理员可查看完整证件号)",
+        ));
+    }
+
+    let (name, id_type, stored): (String, String, String) = conn
+        .query_row(
+            "SELECT name, id_type, id_card FROM delegates WHERE user_id = ?1",
+            params![user_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .map_err(|_| AppError::not_found("Delegate not found"))?;
+    let plain = if stored.is_empty() || stored.starts_with("exempt:") {
+        String::new()
+    } else {
+        state.cipher.decrypt(&stored)?
+    };
+
+    log_audit(
+        &conn,
+        "management",
+        Some(ctx.principal_id),
+        &ctx.email,
+        "Security.RevealIdCard",
+        &format!("delegate:{user_id}"),
+        &format!("Revealed {id_type} ID for {name}"),
+    );
+
+    Ok(Json(json!({
+        "user_id": user_id,
+        "id_type": id_type,
+        "id_card": plain
+    })))
+}
+
 #[derive(Deserialize)]
 pub struct UpdateDelegateReq {
     pub name: String,
     pub gender: String,
     pub school: String,
     pub phone: String,
+    pub id_type: Option<String>,
     pub id_card: Option<String>,
     pub delegate_type: String,
     pub approve_pending_email: Option<bool>,
@@ -414,9 +469,23 @@ pub async fn update_delegate_details(
     )?;
 
     if let Some(id_card) = req.id_card.as_deref().filter(|s| !s.trim().is_empty() && !s.contains('*')) {
+        if !ctx.can_view_id_card() {
+            return Err(AppError::forbidden(
+                "Your role is not permitted to modify National ID / Passport numbers",
+            ));
+        }
+        let itype = req
+            .id_type
+            .as_deref()
+            .filter(|s| !s.trim().is_empty() && *s != "none")
+            .unwrap_or("china_id");
+        let normalized =
+            validate_identity_document(itype, id_card).map_err(AppError::bad_request)?;
+        let enc = state.cipher.encrypt(&normalized)?;
+        let hash = state.cipher.blind_index(itype, &normalized);
         tx.execute(
-            "UPDATE delegates SET id_card = ?1 WHERE user_id = ?2",
-            params![id_card.trim(), user_id],
+            "UPDATE delegates SET id_type = ?1, id_card = ?2, id_card_hash = ?3 WHERE user_id = ?4",
+            params![itype, enc, hash, user_id],
         )?;
     }
 
@@ -1391,6 +1460,7 @@ pub async fn export_delegates_xlsx(
 
     let list = query_delegates_list(
         &conn,
+        &state.cipher,
         &ctx,
         query.dropped.unwrap_or(false),
         query.q.as_deref(),
@@ -1513,4 +1583,161 @@ pub async fn export_special_xlsx(
         &format!("rows={}", rows.len()),
     );
     xlsx_response("special_services.xlsx", bytes)
+}
+
+fn csv_response(filename: &str, csv_body: String) -> AppResult<Response> {
+    // Prefix UTF-8 BOM so Microsoft Excel renders Chinese characters properly
+    let mut bytes = vec![0xEF, 0xBB, 0xBF];
+    bytes.extend_from_slice(csv_body.as_bytes());
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/csv; charset=utf-8")
+        .header(
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{filename}\""),
+        )
+        .body(Body::from(bytes))
+        .map_err(|e| AppError::internal(format!("CSV response build error: {e}")))
+}
+
+#[derive(Deserialize)]
+pub struct CsvExportQuery {
+    pub committee_id: Option<i64>,
+}
+
+/// Export Delegate List as CSV (Item 7)
+pub async fn export_delegates_csv(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<CsvExportQuery>,
+) -> AppResult<Response> {
+    let conn = state.db.lock().unwrap();
+    let ctx = authenticate(&conn, &headers)?;
+    ctx.require_perm(PERM_VIEW_DELEGATES)?;
+
+    let cid = if ctx.mgmt_role.as_deref() == Some("dais") {
+        ctx.assigned_committee_id.or(query.committee_id)
+    } else {
+        query.committee_id
+    };
+
+    let mut stmt = conn.prepare(
+        "SELECT d.reg_no, d.name, d.gender, d.school, d.delegate_type,
+                COALESCE(c.name, ''), COALESCE(s.delegation_name, ''), COALESCE(s.seat_label, ''),
+                COALESCE(s.role_type, ''), u.email, d.phone, COALESCE(t.name, '')
+         FROM delegates d
+         JOIN users u ON u.id = d.user_id
+         LEFT JOIN committees c ON c.id = d.assigned_committee_id
+         LEFT JOIN seats s ON s.id = d.assigned_seat_id
+         LEFT JOIN teams t ON t.id = d.team_id
+         WHERE d.is_dropped = 0 AND (?1 IS NULL OR d.assigned_committee_id = ?1)
+         ORDER BY COALESCE(c.id, 999999), d.reg_no ASC",
+    )?;
+
+    let mut wtr = csv::Writer::from_writer(Vec::new());
+    wtr.write_record([
+        "reg_no",
+        "name",
+        "gender",
+        "school",
+        "delegate_type",
+        "committee",
+        "delegation",
+        "seat_label",
+        "role_type",
+        "email",
+        "phone",
+        "team",
+    ])
+    .map_err(|e| AppError::internal(format!("CSV write error: {e}")))?;
+
+    let rows = stmt.query_map(params![cid], |r| {
+        Ok(vec![
+            r.get::<_, i64>(0)?.to_string(),
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, String>(5)?,
+            r.get::<_, String>(6)?,
+            r.get::<_, String>(7)?,
+            r.get::<_, String>(8)?,
+            r.get::<_, String>(9)?,
+            r.get::<_, String>(10)?,
+            r.get::<_, String>(11)?,
+        ])
+    })?;
+    for row in rows {
+        let rec = row?;
+        wtr.write_record(&rec)
+            .map_err(|e| AppError::internal(format!("CSV write error: {e}")))?;
+    }
+    let csv_bytes = wtr
+        .into_inner()
+        .map_err(|e| AppError::internal(format!("CSV finalize error: {e}")))?;
+    let csv_str = String::from_utf8_lossy(&csv_bytes).to_string();
+    csv_response("delegates.csv", csv_str)
+}
+
+/// Export Country / Delegation List CSV for external conference speaking-order & voting systems (Item 7)
+pub async fn export_countries_csv(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<CsvExportQuery>,
+) -> AppResult<Response> {
+    let conn = state.db.lock().unwrap();
+    let ctx = authenticate(&conn, &headers)?;
+    ctx.require_perm(PERM_VIEW_DELEGATES)?;
+
+    let cid = if ctx.mgmt_role.as_deref() == Some("dais") {
+        ctx.assigned_committee_id.or(query.committee_id)
+    } else {
+        query.committee_id
+    };
+
+    let mut stmt = conn.prepare(
+        "SELECT c.name, s.delegation_name, s.seat_label, s.role_type,
+                COALESCE(d.name, ''), COALESCE(d.school, ''),
+                CASE WHEN s.role_type = 'observer' THEN 'no' ELSE 'yes' END AS voting_rights
+         FROM seats s
+         JOIN committees c ON c.id = s.committee_id
+         LEFT JOIN delegates d ON d.user_id = s.assigned_delegate_id
+         WHERE (?1 IS NULL OR s.committee_id = ?1)
+           AND NOT (s.role_type = 'observer' AND s.assigned_delegate_id IS NULL)
+         ORDER BY c.id ASC, s.delegation_name ASC, s.id ASC",
+    )?;
+
+    let mut wtr = csv::Writer::from_writer(Vec::new());
+    wtr.write_record([
+        "committee",
+        "country_delegation",
+        "seat_label",
+        "role_type",
+        "delegate_name",
+        "school",
+        "voting_rights",
+    ])
+    .map_err(|e| AppError::internal(format!("CSV write error: {e}")))?;
+
+    let rows = stmt.query_map(params![cid], |r| {
+        Ok(vec![
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, String>(5)?,
+            r.get::<_, String>(6)?,
+        ])
+    })?;
+    for row in rows {
+        let rec = row?;
+        wtr.write_record(&rec)
+            .map_err(|e| AppError::internal(format!("CSV write error: {e}")))?;
+    }
+    let csv_bytes = wtr
+        .into_inner()
+        .map_err(|e| AppError::internal(format!("CSV finalize error: {e}")))?;
+    let csv_str = String::from_utf8_lossy(&csv_bytes).to_string();
+    csv_response("countries.csv", csv_str)
 }

@@ -13,6 +13,8 @@ use crate::AppState;
 
 /// SRS PE-4: Maximum single uploaded file size = 5 MB
 pub const MAX_UPLOAD_BYTES: usize = 5 * 1024 * 1024;
+/// Larger limit for Photoshop .psd print templates (25 MB)
+pub const MAX_TEMPLATE_UPLOAD_BYTES: usize = 25 * 1024 * 1024;
 
 pub fn save_uploaded_bytes(
     upload_dir: &std::path::Path,
@@ -20,13 +22,24 @@ pub fn save_uploaded_bytes(
     original_name: &str,
     data: &[u8],
 ) -> AppResult<String> {
+    save_uploaded_bytes_with_limit(upload_dir, category, original_name, data, MAX_UPLOAD_BYTES)
+}
+
+pub fn save_uploaded_bytes_with_limit(
+    upload_dir: &std::path::Path,
+    category: &str,
+    original_name: &str,
+    data: &[u8],
+    max_bytes: usize,
+) -> AppResult<String> {
     if data.is_empty() {
         return Err(AppError::bad_request("Uploaded file is empty"));
     }
-    if data.len() > MAX_UPLOAD_BYTES {
-        return Err(AppError::bad_request(
-            "File exceeds maximum allowed size of 5MB (PE-4)",
-        ));
+    if data.len() > max_bytes {
+        return Err(AppError::bad_request(format!(
+            "File exceeds maximum allowed size of {}MB",
+            max_bytes / (1024 * 1024)
+        )));
     }
 
     let safe_cat: String = category

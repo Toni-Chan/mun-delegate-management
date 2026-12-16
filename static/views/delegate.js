@@ -110,6 +110,12 @@ function drawDelegate(root, state, data, onNavigate) {
 }
 
 function renderOverviewTab(container, conf, p, refresh) {
+  const isInternal = p.delegate_type === 'internal';
+  const isFa = p.delegate_type === 'faculty_advisor';
+  const defaultProofType = isFa ? 'faculty_advisor' : 'internal';
+  const currentPhoto = isFa ? p.work_card_photo : p.student_id_photo;
+  const currentStatus = isFa ? p.fa_status : p.internal_status;
+
   container.innerHTML = `
     <div class="grid-2">
       <div class="card">
@@ -120,7 +126,7 @@ function renderOverviewTab(container, conf, p, refresh) {
             <tr><th>${esc(i18n.t('reg.name'))}</th><td>${esc(p.name)} (${esc(p.gender)})</td></tr>
             <tr><th>${esc(i18n.t('reg.school'))}</th><td>${esc(p.school)}</td></tr>
             <tr><th>${esc(i18n.t('reg.phone'))}</th><td>${esc(p.phone)}</td></tr>
-            <tr><th>${esc(i18n.t('reg.id_card'))}</th><td>${esc(p.id_card)}</td></tr>
+            <tr><th>${esc(i18n.t('reg.id_card'))}</th><td>${p.id_card ? `<code>${esc(p.id_card)}</code> <span class="badge badge-info">${esc(p.id_type || 'china_id')}</span>` : '<span style="color:var(--muted);">Not required / 未采集</span>'}</td></tr>
             <tr><th>${esc(i18n.t('auth.email'))}</th><td>${esc(p.email)} ${p.pending_email ? `<span class="badge badge-warn">Pending: ${esc(p.pending_email)}</span>` : ''}</td></tr>
             <tr><th>${esc(i18n.t('reg.type'))}</th><td>${esc(p.delegate_type)} ${p.internal_status !== 'none' ? `<span class="badge badge-info">Internal: ${esc(p.internal_status)}</span>` : ''} ${p.fa_status !== 'none' ? `<span class="badge badge-info">FA: ${esc(p.fa_status)}</span>` : ''}</td></tr>
             <tr><th>1st / 2nd Choice</th><td>${esc(p.first_choice_committee_name || '—')} / ${esc(p.second_choice_committee_name || '—')}</td></tr>
@@ -136,12 +142,89 @@ function renderOverviewTab(container, conf, p, refresh) {
       </div>
 
       <div class="card">
-        <h3 class="card-title" style="margin-bottom:10px;">Conference Overview & Guide / 会议信息与指引</h3>
-        <p>${esc(i18n.pick(conf, 'overview'))}</p>
-        <div class="notice-box gold">${esc(i18n.pick(conf, 'guide'))}</div>
+        <h3 class="card-title" style="margin-bottom:10px;">Proof of Identity Upload / 校内代表与指导教师身份证明</h3>
+        <p style="font-size:0.86rem;color:var(--muted);margin-top:0;">
+          Internal delegates (学生证/校园卡) and Faculty Advisors (教师工作证) can upload or update their identity verification photo here for organizing committee review.
+        </p>
+        ${
+          currentPhoto
+            ? `<div style="margin-bottom:10px;">
+                <span class="badge ${currentStatus === 'approved' ? 'badge-success' : currentStatus === 'declined' ? 'badge-danger' : 'badge-warn'}">Current Status / 当前状态: ${esc(currentStatus)}</span>
+                <div style="margin-top:8px;"><a href="${esc(currentPhoto)}" target="_blank"><img src="${esc(currentPhoto)}" class="preview-img" alt="Identity Proof" /></a></div>
+              </div>`
+            : `<div class="notice-box" style="margin-bottom:10px;">No proof of identity photo uploaded yet (尚未上传身份证明照片).</div>`
+        }
+        <div class="form-grid">
+          <div class="form-group">
+            <label>Verification Type / 认证类型</label>
+            <select id="proof-type">
+              <option value="internal" ${defaultProofType === 'internal' ? 'selected' : ''}>Internal Delegate (Student ID / 校内代表学生证)</option>
+              <option value="faculty_advisor" ${defaultProofType === 'faculty_advisor' ? 'selected' : ''}>Faculty Advisor (Work Card / 指导教师工作证)</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label>College / 所属学院</label>
+            <input type="text" id="proof-college" value="${esc(isFa ? p.fa_college : p.college)}" />
+          </div>
+          <div class="form-group ${isFa ? 'hidden' : ''}" id="proof-stu-g">
+            <label>Student ID No / 学号</label>
+            <input type="text" id="proof-stuno" value="${esc(p.student_no)}" />
+          </div>
+          <div class="form-group ${isFa ? 'hidden' : ''}" id="proof-yr-g">
+            <label>Enrollment Year / 入学年份</label>
+            <input type="text" id="proof-year" value="${esc(p.enrollment_year)}" placeholder="2024" />
+          </div>
+          <div class="form-group ${isFa ? '' : 'hidden'}" id="proof-emp-g">
+            <label>Employee ID No / 工号</label>
+            <input type="text" id="proof-empno" value="${esc(p.employee_no)}" />
+          </div>
+          <div class="form-group full">
+            <label>Upload ID Photo (≤5MB, JPG/PNG) / 上传证件照片 *</label>
+            <input type="file" id="proof-file" accept="image/*" />
+          </div>
+        </div>
+        <button class="btn btn-primary btn-sm" id="btn-upload-proof">Upload Proof of Identity / 提交审核</button>
       </div>
     </div>
+
+    <div class="card">
+      <h3 class="card-title" style="margin-bottom:10px;">Conference Overview & Guide / 会议信息与指引</h3>
+      <p>${esc(i18n.pick(conf, 'overview'))}</p>
+      <div class="notice-box gold" style="margin-bottom:0;">${esc(i18n.pick(conf, 'guide'))}</div>
+    </div>
   `;
+
+  const pTypeSel = container.querySelector('#proof-type');
+  pTypeSel.addEventListener('change', () => {
+    const fa = pTypeSel.value === 'faculty_advisor';
+    container.querySelector('#proof-stu-g').classList.toggle('hidden', fa);
+    container.querySelector('#proof-yr-g').classList.toggle('hidden', fa);
+    container.querySelector('#proof-emp-g').classList.toggle('hidden', !fa);
+  });
+
+  container.querySelector('#btn-upload-proof').addEventListener('click', async () => {
+    try {
+      const file = container.querySelector('#proof-file').files[0];
+      if (!file) return toast('Please choose an image file first / 请先选择证件图片', 'error');
+      const cat = pTypeSel.value === 'faculty_advisor' ? 'work_cards' : 'student_ids';
+      const up = await uploadFile(cat, file);
+      const res = await apiRequest('/delegate/identity-proof', {
+        method: 'POST',
+        body: {
+          proof_type: pTypeSel.value,
+          photo_url: up.url,
+          college: container.querySelector('#proof-college').value,
+          student_no: container.querySelector('#proof-stuno').value,
+          enrollment_year: container.querySelector('#proof-year').value,
+          employee_no: container.querySelector('#proof-empno').value,
+        },
+      });
+      toast(res.message, 'success');
+      refresh();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
 
   container.querySelector('#btn-email-req').addEventListener('click', async () => {
     try {

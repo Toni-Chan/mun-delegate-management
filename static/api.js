@@ -1,4 +1,5 @@
 const MAX_FILE_BYTES = 5 * 1024 * 1024;
+const MAX_TEMPLATE_BYTES = 25 * 1024 * 1024;
 
 export async function apiRequest(path, options = {}) {
   const { method = 'GET', body, isMultipart = false } = options;
@@ -58,6 +59,20 @@ export async function uploadExcel(path, file) {
   });
 }
 
+export async function uploadTemplate(path, file) {
+  if (!file) throw new Error('No template file selected');
+  if (file.size > MAX_TEMPLATE_BYTES) {
+    throw new Error('Template exceeds 25MB limit (模板文件不能超过 25MB)');
+  }
+  const fd = new FormData();
+  fd.append('file', file);
+  return apiRequest(path, {
+    method: 'POST',
+    body: fd,
+    isMultipart: true,
+  });
+}
+
 export function esc(str) {
   return String(str ?? '')
     .replaceAll('&', '&amp;')
@@ -76,8 +91,10 @@ export function toast(msg, type = 'info') {
   setTimeout(() => el.remove(), 4200);
 }
 
-export function openModal(title, htmlContent) {
+export function openModal(title, htmlContent, options = {}) {
   document.getElementById('modal-title').textContent = title;
+  const card = document.querySelector('#modal-backdrop .modal-card');
+  if (card) card.classList.toggle('modal-wide', Boolean(options.wide));
   const body = document.getElementById('modal-body');
   body.innerHTML = htmlContent;
   document.getElementById('modal-backdrop').classList.remove('hidden');

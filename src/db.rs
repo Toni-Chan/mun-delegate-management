@@ -3,9 +3,14 @@ use rusqlite::{params, Connection};
 use std::path::Path;
 
 use crate::auth::{default_permissions_for_role, hash_password};
+use crate::crypto::SensitiveDataCipher;
 use crate::error::AppResult;
 
-pub fn init_database(path: &Path, seed_demo: bool) -> AppResult<Connection> {
+pub fn init_database(
+    path: &Path,
+    seed_demo: bool,
+    cipher: &SensitiveDataCipher,
+) -> AppResult<Connection> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
@@ -17,14 +22,25 @@ pub fn init_database(path: &Path, seed_demo: bool) -> AppResult<Connection> {
          PRAGMA foreign_keys = ON;
          PRAGMA busy_timeout = 5000;",
     )?;
-    run_migrations(&conn)?;
+    run_migrations(&conn, cipher)?;
     if seed_demo {
-        seed_if_empty(&conn)?;
+        seed_if_empty(&conn, cipher)?;
     }
     Ok(conn)
 }
 
-pub fn run_migrations(conn: &Connection) -> AppResult<()> {
+fn ensure_column(conn: &Connection, table: &str, col: &str, def: &str) -> AppResult<()> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<Result<_, _>>()?;
+    if !cols.iter().any(|c| c == col) {
+        conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {col} {def}"), [])?;
+    }
+    Ok(())
+}
+
+pub fn run_migrations(conn: &Connection, cipher: &SensitiveDataCipher) -> AppResult<()> {
     conn.execute_batch(
         "
         CREATE TABLE IF NOT EXISTS conference_settings (
@@ -121,7 +137,9 @@ pub fn run_migrations(conn: &Connection) -> AppResult<()> {
             gender TEXT NOT NULL,
             school TEXT NOT NULL,
             phone TEXT NOT NULL,
-            id_card TEXT NOT NULL UNIQUE,
+            id_card TEXT NOT NULL DEFAULT '',
+            id_card_hash TEXT NOT NULL DEFAULT '',
+            id_type TEXT NOT NULL DEFAULT 'china_id',
             pending_email TEXT,
             delegate_type TEXT NOT NULL DEFAULT 'normal', -- normal | internal | observer | faculty_advisor
             participation_mode TEXT NOT NULL DEFAULT 'individual', -- individual | team
@@ -268,6 +286,103 @@ pub fn run_migrations(conn: &Connection) -> AppResult<()> {
         ",
     )?;
 
+    // Safe incremental column migrations for existing databases
+    ensure_column(conn, "delegates", "id_card_hash", "TEXT NOT NULL DEFAULT ''")?;
+    ensure_column(conn, "delegates", "id_type", "TEXT NOT NULL DEFAULT 'china_id'")?;
+    ensure_column(conn, "conference_settings", "require_id_number", "INTEGER NOT NULL DEFAULT 1")?;
+    ensure_column(conn, "conference_settings", "placard_template_path", "TEXT NOT NULL DEFAULT ''")?;
+    ensure_column(conn, "conference_settings", "placard_keys_json", "TEXT NOT NULL DEFAULT ''")?;
+    ensure_column(conn, "conference_settings", "badge_template_path", "TEXT NOT NULL DEFAULT ''")?;
+    ensure_column(conn, "conference_settings", "badge_keys_json", "TEXT NOT NULL DEFAULT ''")?;
+    ensure_column(conn, "committees", "placard_template_path", "TEXT NOT NULL DEFAULT ''")?;
+    ensure_column(conn, "committees", "placard_keys_json", "TEXT NOT NULL DEFAULT ''")?;
+    ensure_column(conn, "committees", "badge_template_path", "TEXT NOT NULL DEFAULT ''")?;
+    ensure_column(conn, "committees", "badge_keys_json", "TEXT NOT NULL DEFAULT ''")?;
+
+    // Migrate any legacy plaintext National IDs to AES-256-GCM + HMAC blind index
+    {
+        let mut stmt = conn.prepare("SELECT user_id, id_type, id_card, id_card_hash FROM delegates")?;
+        let rows: Vec<(i64, String, String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<Result<_, _>>()?;
+        for (uid, id_type, raw_id, hash) in rows {
+            if raw_id.trim().is_empty() || raw_id.starts_with("exempt:") {
+                continue;
+            }
+            if !SensitiveDataCipher::is_encrypted(&raw_id) || hash.is_empty() {
+                let plain = cipher.decrypt(&raw_id).unwrap_or(raw_id.clone());
+                let enc = if SensitiveDataCipher::is_encrypted(&raw_id) {
+                    raw_id
+                } else {
+                    cipher.encrypt(&plain)?
+                };
+                let bidx = cipher.blind_index(&id_type, &plain);
+                conn.execute(
+                    "UPDATE delegates SET id_card = ?1, id_card_hash = ?2 WHERE user_id = ?3",
+                    params![enc, bidx, uid],
+                )?;
+            }
+        }
+    }
+    if let Err(err) = conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_delegates_id_card_hash
+         ON delegates(id_card_hash) WHERE id_card_hash != ''",
+        [],
+    ) {
+        tracing::warn!("Could not create idx_delegates_id_card_hash: {err}");
+    }
+
+    // Sync upgraded role permission defaults safely on existing staff rows
+    {
+        let mut stmt = conn.prepare(
+            "SELECT id, mgmt_role, permissions_json FROM users WHERE account_kind = 'management'",
+        )?;
+        let rows: Vec<(i64, Option<String>, Option<String>)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        for (uid, role_opt, perms_opt) in rows {
+            let Some(role) = role_opt else { continue };
+            let mut perms: Vec<String> = perms_opt
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_else(|| default_permissions_for_role(&role));
+            let mut changed = false;
+            if role == "dais" {
+                for needed in ["view_delegates", "edit_delegates", "edit_committee"] {
+                    if !perms.iter().any(|p| p == needed) {
+                        perms.push(needed.to_string());
+                        changed = true;
+                    }
+                }
+                let before = perms.len();
+                perms.retain(|p| p != "edit_conference");
+                if perms.len() != before {
+                    changed = true;
+                }
+            } else if role == "super_team" {
+                for needed in ["edit_conference", "edit_committee"] {
+                    if !perms.iter().any(|p| p == needed) {
+                        perms.push(needed.to_string());
+                        changed = true;
+                    }
+                }
+            } else if role == "admin" {
+                for needed in default_permissions_for_role("admin") {
+                    if !perms.iter().any(|p| p == &needed) {
+                        perms.push(needed);
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                let json_str = serde_json::to_string(&perms).unwrap();
+                let _ = conn.execute(
+                    "UPDATE users SET permissions_json = ?1 WHERE id = ?2",
+                    params![json_str, uid],
+                );
+            }
+        }
+    }
+
     // Enforce single active admission fee & special service at DB level (safe on existing DBs)
     if let Err(err) = conn.execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_unique_active_conference_fee
@@ -369,7 +484,52 @@ pub fn generate_seats_for_delegations(
     Ok(created)
 }
 
-fn seed_if_empty(conn: &Connection) -> AppResult<()> {
+pub fn reset_conference_settings_to_exemplary(conn: &Connection) -> AppResult<()> {
+    let now = Utc::now();
+    let fmt = |d: Duration| (now + d).format("%Y-%m-%dT%H:%M").to_string();
+    conn.execute("DELETE FROM conference_settings", [])?;
+    conn.execute(
+        "INSERT INTO conference_settings (
+            id, title_zh, title_en, overview_zh, overview_en, guide_zh, guide_en,
+            system_version, maintenance_notice,
+            round1_deadline, round2_deadline, payment_deadline,
+            full_refund_deadline, half_refund_deadline, conference_start, conference_end,
+            bank_card_no, bank_name, bank_holder,
+            alipay_qr_path, alipay_email, alipay_name,
+            cash_address, cash_recipient, cash_postal_code,
+            fee_normal, fee_internal, fee_leader, fee_observer, fee_faculty_advisor, fee_hotel_per_night,
+            require_id_number
+        ) VALUES (
+            1, ?1, ?2, ?3, ?4, ?5, ?6,
+            '0.3.0', '',
+            ?7, ?8, ?9,
+            ?10, ?11, ?12, ?13,
+            '6228 0000 0000 0000 000 (示例银行卡号 / Example)', '示例开户银行 / Example Bank Branch', '示例收款户名 / Example Account Holder',
+            '', 'finance@example-mun.org', '示例支付宝账户 / Example Alipay Account',
+            '示例邮寄地址 / Example Campus Mailing Address', '代表服务部 / Delegate Services', '000000',
+            300.0, 150.0, 300.0, 180.0, 100.0, 220.0,
+            1
+        )",
+        params![
+            "模拟联合国大会代表管理系统（示例配置）",
+            "Model United Nations Conference (Exemplary Setup)",
+            "【示例文本】欢迎参加本次模拟联合国大会。请管理员在「会议与费用配置」中替换为您大会的正式简介、日程时间节点与收款账户信息。",
+            "[Exemplary Text] Welcome to this Model United Nations Conference. Administrators can replace this overview, schedule deadlines, and payment details in Conference Settings.",
+            "【示例指引】1. 完成代表注册与邮箱验证；2. 校内代表与指导教师上传身份证明材料待审；3. 按时完成第一/二轮学术测试；4. 核对交易序列号并完成缴费。",
+            "[Exemplary Guide] 1. Register and verify your email; 2. Internal delegates and faculty advisors upload identity proof; 3. Complete Round 1/2 academic tests; 4. Pay using your generated Transaction Serial Number.",
+            fmt(Duration::days(14)),
+            fmt(Duration::days(28)),
+            fmt(Duration::days(35)),
+            fmt(Duration::days(30)),
+            fmt(Duration::days(40)),
+            fmt(Duration::days(50)),
+            fmt(Duration::days(53)),
+        ],
+    )?;
+    Ok(())
+}
+
+fn seed_if_empty(conn: &Connection, cipher: &SensitiveDataCipher) -> AppResult<()> {
     let settings_count: i64 =
         conn.query_row("SELECT COUNT(*) FROM conference_settings", [], |r| r.get(0))?;
     if settings_count > 0 {
@@ -541,14 +701,16 @@ fn seed_if_empty(conn: &Connection) -> AppResult<()> {
         params![demo_pw, created_at],
     )?;
     let d1_uid = conn.last_insert_rowid();
+    let d1_id_enc = cipher.encrypt("330106200405120024")?;
+    let d1_id_hash = cipher.blind_index("china_id", "330106200405120024");
     conn.execute(
         "INSERT INTO delegates (
-            user_id, name, gender, school, phone, id_card, delegate_type, participation_mode,
+            user_id, name, gender, school, phone, id_card, id_card_hash, id_type, delegate_type, participation_mode,
             team_id, first_choice_committee_id, second_choice_committee_id,
             student_no, college, enrollment_year, internal_status
-        ) VALUES (?1, '林微', '女', '浙江大学', '13800138001', '330106200405120018', 'internal', 'team',
-                  ?2, ?3, ?4, '3220101234', '公共管理学院', '2022', 'pending')",
-        params![d1_uid, team_id, committee_ids[0], committee_ids[1]],
+        ) VALUES (?1, '林微', '女', '浙江大学', '13800138001', ?2, ?3, 'china_id', 'internal', 'team',
+                  ?4, ?5, ?6, '3220101234', '公共管理学院', '2022', 'pending')",
+        params![d1_uid, d1_id_enc, d1_id_hash, team_id, committee_ids[0], committee_ids[1]],
     )?;
     conn.execute(
         "UPDATE teams SET leader_user_id = ?1 WHERE id = ?2",
@@ -562,14 +724,16 @@ fn seed_if_empty(conn: &Connection) -> AppResult<()> {
         params![demo_pw, created_at],
     )?;
     let d2_uid = conn.last_insert_rowid();
+    let d2_id_enc = cipher.encrypt("310110200308190013")?;
+    let d2_id_hash = cipher.blind_index("china_id", "310110200308190013");
     conn.execute(
         "INSERT INTO delegates (
-            user_id, name, gender, school, phone, id_card, delegate_type, participation_mode,
+            user_id, name, gender, school, phone, id_card, id_card_hash, id_type, delegate_type, participation_mode,
             first_choice_committee_id, second_choice_committee_id,
             assigned_committee_id, committee_assigned_at, round1_review
-        ) VALUES (?1, '陈宇', '男', '复旦大学', '13800138002', '310110200308190035', 'normal', 'individual',
-                  ?2, ?3, ?2, ?4, '一轮立论扎实，逻辑清晰，建议分配至安理会。')",
-        params![d2_uid, committee_ids[0], committee_ids[2], created_at],
+        ) VALUES (?1, '陈宇', '男', '复旦大学', '13800138002', ?2, ?3, 'china_id', 'normal', 'individual',
+                  ?4, ?5, ?4, ?6, '一轮立论扎实，逻辑清晰，建议分配至安理会。')",
+        params![d2_uid, d2_id_enc, d2_id_hash, committee_ids[0], committee_ids[2], created_at],
     )?;
 
     // Delegate 3: Faculty Advisor (pending review)
@@ -579,13 +743,15 @@ fn seed_if_empty(conn: &Connection) -> AppResult<()> {
         params![demo_pw, created_at],
     )?;
     let d3_uid = conn.last_insert_rowid();
+    let d3_id_enc = cipher.encrypt("330106198203150014")?;
+    let d3_id_hash = cipher.blind_index("china_id", "330106198203150014");
     conn.execute(
         "INSERT INTO delegates (
-            user_id, name, gender, school, phone, id_card, delegate_type, participation_mode,
+            user_id, name, gender, school, phone, id_card, id_card_hash, id_type, delegate_type, participation_mode,
             team_id, fa_college, employee_no, fa_status
-        ) VALUES (?1, '王致远', '男', '浙江大学', '13800138003', '330106198203150079', 'faculty_advisor', 'team',
-                  ?2, '外国语学院', 'T2010089', 'pending')",
-        params![d3_uid, team_id],
+        ) VALUES (?1, '王致远', '男', '浙江大学', '13800138003', ?2, ?3, 'china_id', 'faculty_advisor', 'team',
+                  ?4, '外国语学院', 'T2010089', 'pending')",
+        params![d3_uid, d3_id_enc, d3_id_hash, team_id],
     )?;
 
     Ok(())

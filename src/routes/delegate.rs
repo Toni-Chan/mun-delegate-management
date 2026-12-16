@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-use crate::auth::{authenticate, log_audit};
+use crate::auth::{authenticate, log_audit, mask_id_card};
 use crate::error::{AppError, AppResult};
 use crate::notifications::{record_email, record_sms};
 use crate::AppState;
@@ -149,7 +149,7 @@ pub async fn get_dashboard(
                 d.committee_assigned_at,
                 d.round2_file_path, d.round2_submitted_at, d.round2_review,
                 d.assigned_seat_id, s.seat_label, d.seat_assigned_at,
-                d.is_dropped, d.drop_requested
+                d.is_dropped, d.drop_requested, d.id_type
          FROM delegates d
          JOIN users u ON u.id = d.user_id
          LEFT JOIN teams t ON t.id = d.team_id
@@ -173,6 +173,14 @@ pub async fn get_dashboard(
                 "unassigned"
             };
             let leader_uid: Option<i64> = r.get(15)?;
+            let raw_id: String = r.get(9)?;
+            let id_type: String = r.get(46)?;
+            let masked_id = if raw_id.is_empty() || raw_id.starts_with("exempt:") {
+                String::new()
+            } else {
+                let plain = state.cipher.decrypt(&raw_id).unwrap_or(raw_id);
+                mask_id_card(&plain)
+            };
             Ok(json!({
                 "reg_no": r.get::<_, i64>(0)?,
                 "user_id": r.get::<_, i64>(1)?,
@@ -183,7 +191,8 @@ pub async fn get_dashboard(
                 "gender": r.get::<_, String>(6)?,
                 "school": r.get::<_, String>(7)?,
                 "phone": r.get::<_, String>(8)?,
-                "id_card": r.get::<_, String>(9)?,
+                "id_type": id_type,
+                "id_card": masked_id,
                 "delegate_type": dtype,
                 "participation_mode": r.get::<_, String>(11)?,
                 "team_id": r.get::<_, Option<i64>>(12)?,
@@ -400,6 +409,91 @@ pub async fn request_email_change(
     Ok(Json(json!({
         "ok": true,
         "message": "Email change request submitted for administrator approval"
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct IdentityProofReq {
+    pub proof_type: String, // "internal" | "faculty_advisor"
+    pub photo_url: String,
+    pub student_no: Option<String>,
+    pub college: Option<String>,
+    pub enrollment_year: Option<String>,
+    pub employee_no: Option<String>,
+}
+
+/// Upload or update Student ID / Faculty Work Card proof of identity after registration (Item 4)
+pub async fn upload_identity_proof(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<IdentityProofReq>,
+) -> AppResult<Json<Value>> {
+    if req.photo_url.trim().is_empty() {
+        return Err(AppError::bad_request("Identity proof image is required"));
+    }
+    let conn = state.db.lock().unwrap();
+    let ctx = authenticate(&conn, &headers)?;
+    if !ctx.is_delegate() {
+        return Err(AppError::forbidden("Delegate account required"));
+    }
+
+    match req.proof_type.as_str() {
+        "internal" => {
+            conn.execute(
+                "UPDATE delegates
+                 SET delegate_type = 'internal',
+                     student_id_photo = ?1,
+                     student_no = COALESCE(NULLIF(?2, ''), student_no),
+                     college = COALESCE(NULLIF(?3, ''), college),
+                     enrollment_year = COALESCE(NULLIF(?4, ''), enrollment_year),
+                     internal_status = 'pending'
+                 WHERE user_id = ?5",
+                params![
+                    req.photo_url.trim(),
+                    req.student_no.as_deref().unwrap_or("").trim(),
+                    req.college.as_deref().unwrap_or("").trim(),
+                    req.enrollment_year.as_deref().unwrap_or("").trim(),
+                    ctx.principal_id,
+                ],
+            )?;
+        }
+        "faculty_advisor" => {
+            conn.execute(
+                "UPDATE delegates
+                 SET delegate_type = 'faculty_advisor',
+                     work_card_photo = ?1,
+                     fa_college = COALESCE(NULLIF(?2, ''), fa_college),
+                     employee_no = COALESCE(NULLIF(?3, ''), employee_no),
+                     fa_status = 'pending'
+                 WHERE user_id = ?4",
+                params![
+                    req.photo_url.trim(),
+                    req.college.as_deref().unwrap_or("").trim(),
+                    req.employee_no.as_deref().unwrap_or("").trim(),
+                    ctx.principal_id,
+                ],
+            )?;
+        }
+        _ => {
+            return Err(AppError::bad_request(
+                "proof_type must be 'internal' or 'faculty_advisor'",
+            ));
+        }
+    }
+
+    log_audit(
+        &conn,
+        "delegate",
+        Some(ctx.principal_id),
+        &ctx.email,
+        "Delegate.IdentityProofUpload",
+        &format!("user:{}", ctx.principal_id),
+        &format!("type={}, url={}", req.proof_type, req.photo_url.trim()),
+    );
+
+    Ok(Json(json!({
+        "ok": true,
+        "message": "Identity proof uploaded and submitted for verification (身份证明已上传，等待组委审核)"
     })))
 }
 

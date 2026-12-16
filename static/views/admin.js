@@ -4,13 +4,26 @@ import { i18n } from '../i18n.js';
 let activeTab = 'conference';
 
 export async function renderAdminView(root, state, onReloadPublic) {
-  const tabs = [
-    ['conference', 'admin.tab.conference'],
-    ['committees', 'admin.tab.committees'],
-    ['special', 'admin.tab.special'],
-    ['accounts', 'admin.tab.accounts'],
-    ['system', 'admin.tab.system'],
-  ];
+  const me = state.me || {};
+  const perms = new Set(me.permissions || []);
+  const canEditConf =
+    perms.has('edit_conference') && (me.mgmt_role === 'admin' || me.mgmt_role === 'super_team');
+  const canEditComm = canEditConf || perms.has('edit_committee');
+
+  const tabs = [];
+  if (canEditConf) tabs.push(['conference', 'admin.tab.conference']);
+  if (canEditComm) tabs.push(['committees', 'admin.tab.committees']);
+  if (canEditConf) tabs.push(['special', 'admin.tab.special']);
+  if (perms.has('manage_accounts')) tabs.push(['accounts', 'admin.tab.accounts']);
+  if (perms.has('update_system') || perms.has('manage_accounts')) {
+    tabs.push(['system', 'admin.tab.system']);
+  }
+
+  if (!tabs.length) {
+    root.innerHTML = `<div class="notice-box danger">You do not have permission to access Administration tabs.</div>`;
+    return;
+  }
+  if (!tabs.some((t) => t[0] === activeTab)) activeTab = tabs[0][0];
 
   root.innerHTML = `
     <div class="tabs" id="admin-tabs">
@@ -34,7 +47,7 @@ export async function renderAdminView(root, state, onReloadPublic) {
   const body = root.querySelector('#admin-body');
   try {
     if (activeTab === 'conference') renderConferenceConfig(body, state, onReloadPublic);
-    else if (activeTab === 'committees') renderCommitteesAdmin(body, state, onReloadPublic);
+    else if (activeTab === 'committees') renderCommitteesAdmin(body, state, canEditConf, onReloadPublic);
     else if (activeTab === 'special') renderSpecialAdmin(body, state, onReloadPublic);
     else if (activeTab === 'accounts') await renderAccountsAdmin(body, state);
     else if (activeTab === 'system') await renderSystemAdmin(body, state, onReloadPublic);
@@ -133,6 +146,15 @@ function renderConferenceConfig(body, state, onReloadPublic) {
         <div class="form-group"><label>Postal Code / 邮编</label><input id="cf-cpost" value="${esc(pm.cash_postal_code)}" /></div>
 
         <div class="form-group full">
+          <div class="notice-box" style="margin:0;">
+            <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
+              <input type="checkbox" id="cf-req-id" ${c.require_id_number !== false ? 'checked' : ''} style="width:auto;" />
+              <span><strong>Require National ID / Passport during registration / 注册时要求填写身份证或护照号</strong> (Uncheck for international conferences where lodging does not require ID collection)</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="form-group full">
           <button type="submit" class="btn btn-primary">${esc(i18n.t('common.save'))}</button>
         </div>
       </form>
@@ -179,6 +201,7 @@ function renderConferenceConfig(body, state, onReloadPublic) {
           fee_observer: Number(body.querySelector('#cf-fobs').value),
           fee_faculty_advisor: Number(body.querySelector('#cf-ffa').value),
           fee_hotel_per_night: Number(body.querySelector('#cf-fhotel').value),
+          require_id_number: body.querySelector('#cf-req-id').checked,
         },
       });
       toast('Conference settings updated / 会议设置已保存', 'success');
@@ -190,59 +213,69 @@ function renderConferenceConfig(body, state, onReloadPublic) {
   });
 }
 
-function renderCommitteesAdmin(body, state, onReloadPublic) {
-  const committees = state.committees || [];
+function renderCommitteesAdmin(body, state, canCreateDelete, onReloadPublic) {
+  const me = state.me || {};
+  const allCommittees = state.committees || [];
+  const committees =
+    me.mgmt_role === 'dais' && me.assigned_committee_id
+      ? allCommittees.filter((c) => c.id === me.assigned_committee_id)
+      : allCommittees;
+
   body.innerHTML = `
-    <div class="card">
-      <h3 class="card-title" style="margin-bottom:12px;">Create Committee / 新增委员会</h3>
-      <form id="new-comm-form" class="form-grid">
-        <div class="form-group"><label>Committee Name *</label><input id="nc-name" required placeholder="e.g. ECOSOC" /></div>
-        <div class="form-group"><label>Topic 1 *</label><input id="nc-t1" required /></div>
-        <div class="form-group"><label>Topic 2 (optional)</label><input id="nc-t2" /></div>
-        <div class="form-group"><label>Total Delegations</label><input type="number" id="nc-dcount" value="20" min="1" /></div>
-        <div class="form-group">
-          <label>Execution Type / 会议执行类型</label>
-          <select id="nc-exec">
-            <option value="regular">Regular Committee / 常规委员会</option>
-            <option value="special">Special Committee / 特别委员会</option>
-            <option value="crisis_linked">Linked Crisis System / 联动系统</option>
-            <option value="mpc">Main Press Center / 主媒体中心</option>
-          </select>
-        </div>
-        <div class="form-group">
-          <label>Delegate Mode / 会议代表模式</label>
-          <select id="nc-mode">
-            <option value="single">Single Delegate / 单代表</option>
-            <option value="double">Double Delegate / 双代表</option>
-            <option value="multi">Multi Delegate / 多代表</option>
-            <option value="crisis_linked">Linked Max per Country / 联动上限</option>
-            <option value="mpc">MPC (1 Chief + N Journalists)</option>
-          </select>
-        </div>
-        <div class="form-group"><label>Delegates per Delegation (or MPC Journalists)</label><input type="number" id="nc-per" value="1" min="1" /></div>
-        <div class="form-group">
-          <label>Round 2 Mode / 第二轮测试类型</label>
-          <select id="nc-r2">
-            <option value="none">None / 无</option>
-            <option value="written">Written Test / 笔试</option>
-            <option value="interview">Interview / 面试</option>
-          </select>
-        </div>
-        <div class="form-group"><label>Round 1 Prompt File</label><input type="file" id="nc-r1-file" /></div>
-        <div class="form-group"><label>Round 2 Prompt File</label><input type="file" id="nc-r2-file" /></div>
-        <div class="form-group full">
-          <label>Initial Delegations (comma or newline separated — auto-generates seats / 初始代表团名录，提交后自动生成席位)</label>
-          <textarea id="nc-dels" placeholder="中国, 美国, 英国, 法国, 德国"></textarea>
-        </div>
-        <div class="form-group full"><button type="submit" class="btn btn-primary">Create Committee & Generate Seats</button></div>
-      </form>
-    </div>
+    ${
+      canCreateDelete
+        ? `<div class="card">
+            <h3 class="card-title" style="margin-bottom:12px;">Create Committee / 新增委员会</h3>
+            <form id="new-comm-form" class="form-grid">
+              <div class="form-group"><label>Committee Name *</label><input id="nc-name" required placeholder="e.g. ECOSOC" /></div>
+              <div class="form-group"><label>Topic 1 *</label><input id="nc-t1" required /></div>
+              <div class="form-group"><label>Topic 2 (optional)</label><input id="nc-t2" /></div>
+              <div class="form-group"><label>Total Delegations</label><input type="number" id="nc-dcount" value="20" min="1" /></div>
+              <div class="form-group">
+                <label>Execution Type / 会议执行类型</label>
+                <select id="nc-exec">
+                  <option value="regular">Regular Committee / 常规委员会</option>
+                  <option value="special">Special Committee / 特别委员会</option>
+                  <option value="crisis_linked">Linked Crisis System / 联动系统</option>
+                  <option value="mpc">Main Press Center / 主媒体中心</option>
+                </select>
+              </div>
+              <div class="form-group">
+                <label>Delegate Mode / 会议代表模式</label>
+                <select id="nc-mode">
+                  <option value="single">Single Delegate / 单代表</option>
+                  <option value="double">Double Delegate / 双代表</option>
+                  <option value="multi">Multi Delegate / 多代表</option>
+                  <option value="crisis_linked">Linked Max per Country / 联动上限</option>
+                  <option value="mpc">MPC (1 Chief + N Journalists)</option>
+                </select>
+              </div>
+              <div class="form-group"><label>Delegates per Delegation (or MPC Journalists)</label><input type="number" id="nc-per" value="1" min="1" /></div>
+              <div class="form-group">
+                <label>Round 2 Mode / 第二轮测试类型</label>
+                <select id="nc-r2">
+                  <option value="none">None / 无</option>
+                  <option value="written">Written Test / 笔试</option>
+                  <option value="interview">Interview / 面试</option>
+                </select>
+              </div>
+              <div class="form-group"><label>Round 1 Prompt File</label><input type="file" id="nc-r1-file" /></div>
+              <div class="form-group"><label>Round 2 Prompt File</label><input type="file" id="nc-r2-file" /></div>
+              <div class="form-group full">
+                <label>Initial Delegations (comma or newline separated — auto-generates seats / 初始代表团名录，提交后自动生成席位)</label>
+                <textarea id="nc-dels" placeholder="中国, 美国, 英国, 法国, 德国"></textarea>
+              </div>
+              <div class="form-group full"><button type="submit" class="btn btn-primary">Create Committee & Generate Seats</button></div>
+            </form>
+          </div>`
+        : `<div class="notice-box gold">Committee Dais View: You can edit your assigned committee's details, topics, prompts, and add or remove positions/seats.</div>`
+    }
 
     <div class="card">
-      <h3 class="card-title" style="margin-bottom:12px;">Existing Committees (${committees.length})</h3>
+      <h3 class="card-title" style="margin-bottom:12px;">Committees &amp; Positions (${committees.length})</h3>
       <div class="table-wrap">
         <table>
-          <tr><th>ID</th><th>Name & Topics</th><th>Type / Mode</th><th>R2</th><th>Delegation Roster & Seats</th><th>Action</th></tr>
+          <tr><th>ID</th><th>Name & Topics</th><th>Type / Mode</th><th>R2</th><th>Manage Committee &amp; Positions</th><th>Action</th></tr>
           ${committees
             .map(
               (c) => `
@@ -253,11 +286,12 @@ function renderCommitteesAdmin(body, state, onReloadPublic) {
                 <td><span class="badge badge-gold">${esc(c.round2_type)}</span></td>
                 <td>
                   <div class="inline-row">
-                    <button class="btn btn-outline btn-sm view-seats" data-cid="${c.id}" data-name="${esc(c.name)}">View Seats / 查看席位</button>
-                    <button class="btn btn-outline btn-sm add-dels" data-cid="${c.id}" data-name="${esc(c.name)}">+ Delegations / Excel</button>
+                    <button class="btn btn-primary btn-sm edit-comm" data-cid="${c.id}">Edit Details / 编辑详情</button>
+                    <button class="btn btn-outline btn-sm view-seats" data-cid="${c.id}" data-name="${esc(c.name)}">Manage Seats / 增删席位</button>
+                    <button class="btn btn-outline btn-sm add-dels" data-cid="${c.id}" data-name="${esc(c.name)}">+ Batch / Excel</button>
                   </div>
                 </td>
-                <td><button class="btn btn-danger btn-sm del-comm" data-cid="${c.id}">${esc(i18n.t('common.delete'))}</button></td>
+                <td>${canCreateDelete ? `<button class="btn btn-danger btn-sm del-comm" data-cid="${c.id}">${esc(i18n.t('common.delete'))}</button>` : '—'}</td>
               </tr>`
             )
             .join('')}
@@ -266,7 +300,7 @@ function renderCommitteesAdmin(body, state, onReloadPublic) {
     </div>
   `;
 
-  body.querySelector('#new-comm-form').addEventListener('submit', async (e) => {
+  body.querySelector('#new-comm-form')?.addEventListener('submit', async (e) => {
     e.preventDefault();
     try {
       let r1Path = '';
@@ -300,29 +334,145 @@ function renderCommitteesAdmin(body, state, onReloadPublic) {
       });
       toast(`Committee created with ${res.seats_created} seats!`, 'success');
       await onReloadPublic();
-      renderCommitteesAdmin(body, state, onReloadPublic);
+      renderCommitteesAdmin(body, state, canCreateDelete, onReloadPublic);
     } catch (err) {
       toast(err.message, 'error');
     }
   });
 
-  body.querySelectorAll('.view-seats').forEach((b) => {
-    b.addEventListener('click', async () => {
-      const res = await apiRequest(`/mgmt/committees/${b.dataset.cid}/seats`);
-      const seats = res.seats || [];
-      openModal(
-        `Seats — ${b.dataset.name} (${seats.length})`,
-        `<div class="table-wrap"><table>
-          <tr><th>ID</th><th>Delegation</th><th>Seat Label</th><th>Role</th><th>Assigned Delegate</th></tr>
-          ${seats
-            .map(
-              (s) =>
-                `<tr><td>#${s.id}</td><td>${esc(s.delegation_name)}</td><td><strong>${esc(s.seat_label)}</strong></td><td>${esc(s.role_type)}</td><td>${s.assigned_delegate_name ? `<span class="badge badge-success">${esc(s.assigned_delegate_name)}</span>` : '<span style="color:var(--muted);">Open</span>'}</td></tr>`
-            )
-            .join('')}
-        </table></div>`
+  // Edit Committee Details (Item 6 - accessible by Dais for their committee, plus Super/Admin)
+  body.querySelectorAll('.edit-comm').forEach((b) => {
+    b.addEventListener('click', () => {
+      const c = committees.find((x) => x.id === Number(b.dataset.cid));
+      const m = openModal(
+        `Edit Committee — ${c.name}`,
+        `
+        <div class="form-grid">
+          <div class="form-group"><label>Committee Name</label><input id="ec-name" value="${esc(c.name)}" /></div>
+          <div class="form-group"><label>Total Delegations</label><input type="number" id="ec-dcount" value="${c.delegation_count}" min="1" /></div>
+          <div class="form-group"><label>Topic 1</label><input id="ec-t1" value="${esc(c.topic1)}" /></div>
+          <div class="form-group"><label>Topic 2</label><input id="ec-t2" value="${esc(c.topic2 || '')}" /></div>
+          <div class="form-group"><label>Exec Type</label>
+            <select id="ec-exec">
+              ${['regular', 'special', 'crisis_linked', 'mpc'].map((t) => `<option value="${t}" ${c.exec_type === t ? 'selected' : ''}>${t}</option>`).join('')}
+            </select>
+          </div>
+          <div class="form-group"><label>Delegate Mode</label>
+            <select id="ec-mode">
+              ${['single', 'double', 'multi', 'crisis_linked', 'mpc'].map((t) => `<option value="${t}" ${c.delegate_mode === t ? 'selected' : ''}>${t}</option>`).join('')}
+            </select>
+          </div>
+          <div class="form-group"><label>Delegates per Delegation</label><input type="number" id="ec-per" value="${c.delegates_per_delegation}" min="1" /></div>
+          <div class="form-group"><label>Round 2 Mode</label>
+            <select id="ec-r2">
+              ${['none', 'written', 'interview'].map((t) => `<option value="${t}" ${c.round2_type === t ? 'selected' : ''}>${t}</option>`).join('')}
+            </select>
+          </div>
+          <div class="form-group"><label>Replace Round 1 Prompt (optional)</label><input type="file" id="ec-r1-f" /></div>
+          <div class="form-group"><label>Replace Round 2 Prompt (optional)</label><input type="file" id="ec-r2-f" /></div>
+        </div>
+        <button class="btn btn-primary" id="ec-save">${esc(i18n.t('common.save'))}</button>
+        `
       );
+      m.querySelector('#ec-save').addEventListener('click', async () => {
+        try {
+          let r1Path = null;
+          let r2Path = null;
+          const f1 = m.querySelector('#ec-r1-f').files[0];
+          if (f1) r1Path = (await uploadFile('prompts', f1)).url;
+          const f2 = m.querySelector('#ec-r2-f').files[0];
+          if (f2) r2Path = (await uploadFile('prompts', f2)).url;
+          await apiRequest(`/admin/committees/${c.id}`, {
+            method: 'PUT',
+            body: {
+              name: m.querySelector('#ec-name').value,
+              topic1: m.querySelector('#ec-t1').value,
+              topic2: m.querySelector('#ec-t2').value,
+              delegation_count: Number(m.querySelector('#ec-dcount').value),
+              exec_type: m.querySelector('#ec-exec').value,
+              delegate_mode: m.querySelector('#ec-mode').value,
+              delegates_per_delegation: Number(m.querySelector('#ec-per').value),
+              round2_type: m.querySelector('#ec-r2').value,
+              round1_prompt_path: r1Path,
+              round2_prompt_path: r2Path,
+            },
+          });
+          closeModal();
+          toast('Committee updated / 委员会信息已更新', 'success');
+          await onReloadPublic();
+          renderCommitteesAdmin(body, state, canCreateDelete, onReloadPublic);
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      });
     });
+  });
+
+  // Manage Seats (View, Add Position, Remove Position — Item 6)
+  const openSeatsManager = async (cid, cname) => {
+    const res = await apiRequest(`/mgmt/committees/${cid}/seats`);
+    const seats = res.seats || [];
+    const m = openModal(
+      `Manage Positions / Seats — ${cname} (${seats.length})`,
+      `
+      <div class="notice-box" style="margin-bottom:12px;">
+        <strong>Add Position / 新增席位</strong>
+        <div class="inline-row" style="margin-top:8px;">
+          <input type="text" id="ns-del" placeholder="Country / Delegation (e.g. 荷兰)" style="flex:1;" />
+          <input type="text" id="ns-label" placeholder="Seat Label (optional)" style="flex:1;" />
+          <select id="ns-role" style="width:auto;">
+            <option value="delegate">delegate</option>
+            <option value="editor_in_chief">editor_in_chief</option>
+            <option value="journalist">journalist</option>
+            <option value="observer">observer</option>
+          </select>
+          <button class="btn btn-primary btn-sm" id="ns-add">Add / 添加</button>
+        </div>
+      </div>
+      <div class="table-wrap"><table>
+        <tr><th>ID</th><th>Delegation</th><th>Seat Label</th><th>Role</th><th>Assigned</th><th>Action</th></tr>
+        ${seats
+          .map(
+            (s) =>
+              `<tr><td>#${s.id}</td><td>${esc(s.delegation_name)}</td><td><strong>${esc(s.seat_label)}</strong></td><td>${esc(s.role_type)}</td><td>${s.assigned_delegate_name ? `<span class="badge badge-success">${esc(s.assigned_delegate_name)}</span>` : '<span style="color:var(--muted);">Open</span>'}</td><td><button class="btn btn-danger btn-sm del-seat" data-sid="${s.id}">Remove</button></td></tr>`
+          )
+          .join('')}
+      </table></div>
+      `,
+      { wide: true }
+    );
+    m.querySelector('#ns-add').addEventListener('click', async () => {
+      try {
+        await apiRequest(`/admin/committees/${cid}/seats`, {
+          method: 'POST',
+          body: {
+            delegation_name: m.querySelector('#ns-del').value,
+            seat_label: m.querySelector('#ns-label').value || null,
+            role_type: m.querySelector('#ns-role').value,
+          },
+        });
+        toast('Position added / 席位已添加', 'success');
+        openSeatsManager(cid, cname);
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    });
+    m.querySelectorAll('.del-seat').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        if (!confirm('Remove this position/seat from the committee?')) return;
+        try {
+          await apiRequest(`/admin/committees/${cid}/seats/${btn.dataset.sid}`, { method: 'DELETE' });
+          toast('Position removed / 席位已移除', 'success');
+          openSeatsManager(cid, cname);
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      });
+    });
+  };
+
+  body.querySelectorAll('.view-seats').forEach((b) => {
+    b.addEventListener('click', () => openSeatsManager(Number(b.dataset.cid), b.dataset.name));
   });
 
   body.querySelectorAll('.add-dels').forEach((b) => {
@@ -381,7 +531,7 @@ function renderCommitteesAdmin(body, state, onReloadPublic) {
       await apiRequest(`/admin/committees/${b.dataset.cid}`, { method: 'DELETE' });
       toast('Committee deleted', 'success');
       await onReloadPublic();
-      renderCommitteesAdmin(body, state, onReloadPublic);
+      renderCommitteesAdmin(body, state, canCreateDelete, onReloadPublic);
     });
   });
 }
@@ -499,23 +649,31 @@ async function renderAccountsAdmin(body, state) {
     <div class="card">
       <div class="card-header">
         <h3 class="card-title">All User Accounts (${accounts.length})</h3>
-        <button class="btn btn-danger btn-sm" id="btn-deact-accs">Deactivate Selected / 标记不可用</button>
+        <div class="inline-row">
+          <button class="btn btn-outline btn-sm batch-deact" data-scope="delegates">Batch Deactivate Delegates / 停用全部代表</button>
+          <button class="btn btn-outline btn-sm batch-deact" data-scope="non_admin_staff">Batch Deactivate Non-Admin Staff / 停用非管理员组委</button>
+          <button class="btn btn-danger btn-sm batch-deact" data-scope="all_non_admin">Batch Deactivate All Non-Admin / 停用所有非管理员</button>
+          <button class="btn btn-danger btn-sm" id="btn-deact-accs">Deactivate Selected / 停用所选</button>
+        </div>
       </div>
       <div class="table-wrap">
         <table>
           <tr><th></th><th>ID</th><th>Email</th><th>Kind / Role</th><th>Status</th><th>Permissions</th><th>Action</th></tr>
           ${accounts
             .map(
-              (a) => `
+              (a) => {
+                const isProtectedAdmin = a.mgmt_role === 'admin';
+                return `
               <tr>
-                <td><input type="checkbox" class="acc-cb" value="${a.id}" /></td>
+                <td>${isProtectedAdmin ? '<span title="Protected Admin">🔒</span>' : `<input type="checkbox" class="acc-cb" value="${a.id}" />`}</td>
                 <td>#${a.id}</td>
                 <td><strong>${esc(a.email)}</strong>${a.delegate_name ? `<br/><span style="color:var(--muted);">${esc(a.delegate_name)}</span>` : ''}</td>
-                <td><span class="badge badge-info">${esc(a.account_kind)}</span> ${a.mgmt_role ? `<span class="badge badge-gold">${esc(a.mgmt_role)}</span>` : ''} ${a.assigned_committee_name ? `<br/><span style="font-size:0.78rem;">${esc(a.assigned_committee_name)}</span>` : ''}</td>
+                <td><span class="badge badge-info">${esc(a.account_kind)}</span> ${a.mgmt_role ? `<span class="badge badge-gold">${esc(a.mgmt_role)}</span>` : ''} ${isProtectedAdmin ? '<span class="badge badge-success">Protected</span>' : ''} ${a.assigned_committee_name ? `<br/><span style="font-size:0.78rem;">${esc(a.assigned_committee_name)}</span>` : ''}</td>
                 <td><span class="badge ${a.is_active ? 'badge-success' : 'badge-danger'}">${a.is_active ? 'Active' : 'Disabled'}</span></td>
                 <td style="font-size:0.76rem;max-width:260px;">${(a.permissions || []).length ? `${a.permissions.length} perms` : '—'}</td>
-                <td>${a.account_kind === 'management' ? `<button class="btn btn-outline btn-sm edit-perms" data-uid="${a.id}">Edit Perms / 权限</button>` : '—'}</td>
-              </tr>`
+                <td>${a.account_kind === 'management' && !isProtectedAdmin ? `<button class="btn btn-outline btn-sm edit-perms" data-uid="${a.id}">Edit Perms / 权限</button>` : '—'}</td>
+              </tr>`;
+              }
             )
             .join('')}
         </table>
@@ -558,13 +716,34 @@ async function renderAccountsAdmin(body, state) {
     }
   });
 
+  body.querySelectorAll('.batch-deact').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const scope = btn.dataset.scope;
+      if (!confirm(`Batch deactivate scope "${scope}"? Administrator accounts will remain protected.`)) return;
+      try {
+        const res = await apiRequest('/admin/accounts/batch-deactivate', {
+          method: 'POST',
+          body: { scope },
+        });
+        toast(`Batch deactivated ${res.deactivated} account(s)`, 'success');
+        renderAccountsAdmin(body, state);
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    });
+  });
+
   body.querySelector('#btn-deact-accs').addEventListener('click', async () => {
     const ids = [...body.querySelectorAll('.acc-cb:checked')].map((c) => Number(c.value));
     if (!ids.length) return toast('Select accounts first', 'error');
     if (!confirm(`Deactivate ${ids.length} selected account(s)?`)) return;
-    await apiRequest('/admin/accounts/deactivate', { method: 'POST', body: { user_ids: ids } });
-    toast('Selected accounts deactivated', 'success');
-    renderAccountsAdmin(body, state);
+    try {
+      await apiRequest('/admin/accounts/deactivate', { method: 'POST', body: { user_ids: ids } });
+      toast('Selected accounts deactivated', 'success');
+      renderAccountsAdmin(body, state);
+    } catch (err) {
+      toast(err.message, 'error');
+    }
   });
 
   body.querySelectorAll('.edit-perms').forEach((b) => {
@@ -623,8 +802,20 @@ async function renderSystemAdmin(body, state, onReloadPublic) {
 
       <div class="card">
         <h3 class="card-title" style="margin-bottom:10px;">Database Disaster Backup (SA-1 / IN-2) / 数据库备份</h3>
-        <p style="font-size:0.86rem;color:var(--muted);">Generates an atomic SQLite snapshot using <code>VACUUM INTO</code> ready for off-site cloud storage or disaster recovery.</p>
+        <p style="font-size:0.86rem;color:var(--muted);">Generates an atomic SQLite snapshot using <code>VACUUM INTO</code> ready for off-site cloud storage or disaster recovery. Note: National IDs inside the DB are AES-256-GCM encrypted using the separate key file / env var.</p>
         <a class="btn btn-gold" href="/api/admin/backup">Download SQLite Backup (.db) / 下载数据库备份</a>
+      </div>
+    </div>
+
+    <div class="card" style="border-color:#f3b5b0;">
+      <h3 class="card-title" style="color:var(--danger);margin-bottom:8px;">Reset System to Fresh State / 重置系统至初始状态</h3>
+      <p style="font-size:0.86rem;color:var(--muted);margin-top:0;">
+        Clears all delegates, teams, committees, seats, orders, refunds, special services, uploads, and non-admin accounts.
+        Conference basic info is restored to exemplary placeholder text and <strong>only your administrator account</strong> remains.
+      </p>
+      <div class="inline-row">
+        <input type="text" id="reset-confirm-input" placeholder='Type "RESET" to confirm / 输入 RESET 确认' style="max-width:260px;" />
+        <button class="btn btn-danger btn-sm" id="btn-reset-system">Reset System / 执行系统重置</button>
       </div>
     </div>
 
@@ -655,5 +846,26 @@ async function renderSystemAdmin(body, state, onReloadPublic) {
     toast('System metadata updated', 'success');
     await onReloadPublic();
     renderSystemAdmin(body, state, onReloadPublic);
+  });
+
+  body.querySelector('#btn-reset-system')?.addEventListener('click', async () => {
+    const val = body.querySelector('#reset-confirm-input').value.trim();
+    if (val !== 'RESET') {
+      return toast('Please type RESET in the confirmation box first', 'error');
+    }
+    if (!confirm('FINAL WARNING: Permanently wipe all conference data and reset to fresh exemplary state with only the admin account?')) {
+      return;
+    }
+    try {
+      const res = await apiRequest('/admin/reset-system', {
+        method: 'POST',
+        body: { confirm: 'RESET' },
+      });
+      toast(res.message, 'success');
+      await onReloadPublic();
+      renderSystemAdmin(body, state, onReloadPublic);
+    } catch (err) {
+      toast(err.message, 'error');
+    }
   });
 }
