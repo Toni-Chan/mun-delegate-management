@@ -11,7 +11,10 @@ use std::sync::Arc;
 use crate::auth::{authenticate, hash_password, log_audit, AuthContext};
 use crate::error::{AppError, AppResult};
 use crate::notifications::{record_email, record_sms};
-use crate::routes::delegate::{compute_refund_ratio, fee_for_delegate, generate_order_serial};
+use crate::routes::delegate::{
+    active_conference_fee_status, active_special_service_status, compute_refund_ratio,
+    fee_for_delegate, generate_order_serial,
+};
 use crate::AppState;
 
 /// Resolves the team ID that the current session (either team account OR designated team leader) manages.
@@ -139,6 +142,8 @@ pub async fn get_team_dashboard(
             })?
             .collect::<Result<_, _>>()?;
 
+        let conf_fee_status = active_conference_fee_status(&conn, uid)?;
+
         members.push(json!({
             "reg_no": reg_no,
             "user_id": uid,
@@ -153,6 +158,8 @@ pub async fn get_team_dashboard(
             "assigned_committee": cname,
             "assigned_seat": slabel,
             "conference_fee": conf_fee,
+            "conference_fee_status": conf_fee_status.clone().unwrap_or_else(|| "none".to_string()),
+            "can_pay_conference_fee": conf_fee_status.is_none(),
             "hotel_per_night": hotel_rate,
             "order_items": items,
             "special_enrollments": specials,
@@ -601,17 +608,29 @@ pub async fn create_team_order(
     let mut has_s = false;
     let mut to_insert: Vec<(i64, String, Option<i64>, i64, f64)> = Vec::new();
 
+    let mut seen_conf_users = std::collections::HashSet::new();
+    let mut seen_user_services = std::collections::HashSet::new();
+
     for entry in &req.items {
-        let in_team: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM delegates WHERE user_id = ?1 AND team_id = ?2",
-            params![entry.delegate_user_id, team_id],
-            |r| r.get(0),
-        )?;
-        if in_team == 0 {
-            return Err(AppError::bad_request("One or more delegates are not in this team"));
-        }
+        let member_name: String = tx
+            .query_row(
+                "SELECT name FROM delegates WHERE user_id = ?1 AND team_id = ?2",
+                params![entry.delegate_user_id, team_id],
+                |r| r.get(0),
+            )
+            .map_err(|_| AppError::bad_request("One or more delegates are not in this team"))?;
         let (conf_fee, hotel_rate, _) = fee_for_delegate(&tx, entry.delegate_user_id)?;
         if entry.pay_conference_fee {
+            if !seen_conf_users.insert(entry.delegate_user_id) {
+                return Err(AppError::conflict(format!(
+                    "Duplicate admission/conference fee in batch order for {member_name} (同一订单中重复为 {member_name} 勾选了会费)."
+                )));
+            }
+            if let Some(existing_status) = active_conference_fee_status(&tx, entry.delegate_user_id)? {
+                return Err(AppError::conflict(format!(
+                    "Delegate {member_name} already has an active admission/conference fee order (status: {existing_status}) (代表 {member_name} 的会费已缴纳或有待确认订单，不可重复缴费)."
+                )));
+            }
             has_c = true;
             total += conf_fee;
             to_insert.push((
@@ -635,6 +654,16 @@ pub async fn create_team_order(
             ));
         }
         for sid in &entry.special_service_ids {
+            if !seen_user_services.insert((entry.delegate_user_id, *sid)) {
+                continue;
+            }
+            if let Some(existing_status) =
+                active_special_service_status(&tx, entry.delegate_user_id, *sid)?
+            {
+                return Err(AppError::conflict(format!(
+                    "Delegate {member_name} already has an active order for special service #{sid} (status: {existing_status}) (代表 {member_name} 已报名该特殊服务或存在待确认订单)."
+                )));
+            }
             has_s = true;
             let fee: f64 = tx.query_row(
                 "SELECT fee FROM special_services WHERE id = ?1 AND is_active = 1",

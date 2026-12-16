@@ -45,6 +45,39 @@ pub fn fee_for_delegate(conn: &Connection, user_id: i64) -> AppResult<(f64, f64,
     Ok((conf_fee, f_hotel, dtype))
 }
 
+pub fn active_conference_fee_status(conn: &Connection, user_id: i64) -> AppResult<Option<String>> {
+    match conn.query_row(
+        "SELECT status FROM order_items
+         WHERE delegate_user_id = ?1 AND item_type = 'conference_fee' AND status != 'refunded'
+         ORDER BY id DESC LIMIT 1",
+        params![user_id],
+        |r| r.get::<_, String>(0),
+    ) {
+        Ok(s) => Ok(Some(s)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub fn active_special_service_status(
+    conn: &Connection,
+    user_id: i64,
+    service_id: i64,
+) -> AppResult<Option<String>> {
+    match conn.query_row(
+        "SELECT status FROM order_items
+         WHERE delegate_user_id = ?1 AND item_type = 'special_service'
+           AND service_id = ?2 AND status != 'refunded'
+         ORDER BY id DESC LIMIT 1",
+        params![user_id, service_id],
+        |r| r.get::<_, String>(0),
+    ) {
+        Ok(s) => Ok(Some(s)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
 pub fn generate_order_serial(type_code: &str, seq_no: i64, delegate_type: &str) -> String {
     let ts = Utc::now().format("%Y%m%d%H%M%S");
     let dtype_short = match delegate_type {
@@ -302,12 +335,16 @@ pub async fn get_dashboard(
         .ok()
         .flatten();
 
+    let conf_fee_status = active_conference_fee_status(&conn, uid)?;
+
     Ok(Json(json!({
         "profile": profile,
         "first_choice_round1_prompt": first_choice_prompt.unwrap_or_default(),
         "my_fees": {
             "conference_fee": conf_fee,
             "hotel_per_night": hotel_rate,
+            "conference_fee_status": conf_fee_status.clone().unwrap_or_else(|| "none".to_string()),
+            "can_pay_conference_fee": conf_fee_status.is_none(),
         },
         "interview_slots": interview_slots,
         "order_items": order_items,
@@ -673,6 +710,11 @@ pub async fn create_order(
     let mut items_to_insert: Vec<(String, Option<i64>, i64, f64)> = Vec::new();
 
     if req.pay_conference_fee {
+        if let Some(existing_status) = active_conference_fee_status(&tx, uid)? {
+            return Err(AppError::conflict(format!(
+                "Admission/conference fee already has an active order (status: {existing_status}). Each delegate only pays the admission fee once (会费已缴纳或已有待确认订单，每位代表仅需缴纳一次会费)."
+            )));
+        }
         total += conf_fee;
         items_to_insert.push(("conference_fee".to_string(), None, 0, conf_fee));
     }
@@ -681,7 +723,16 @@ pub async fn create_order(
         total += hotel_amt;
         items_to_insert.push(("hotel".to_string(), None, req.hotel_nights, hotel_amt));
     }
+    let mut seen_services = std::collections::HashSet::new();
     for sid in &req.special_service_ids {
+        if !seen_services.insert(*sid) {
+            continue;
+        }
+        if let Some(existing_status) = active_special_service_status(&tx, uid, *sid)? {
+            return Err(AppError::conflict(format!(
+                "Special service #{sid} already has an active order (status: {existing_status}) (该特殊服务已报名或有待确认订单，不可重复缴费)."
+            )));
+        }
         let fee: f64 = tx
             .query_row(
                 "SELECT fee FROM special_services WHERE id = ?1 AND is_active = 1",

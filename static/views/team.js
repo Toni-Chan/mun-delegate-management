@@ -138,22 +138,37 @@ function drawTeam(root, state, data, onSessionChange) {
         <table>
           <tr><th>Member</th><th>Conf Fee</th><th>Hotel Nights</th><th>Special Services</th></tr>
           ${members
-            .map(
-              (m) => `
+            .map((m) => {
+              const canConf = m.can_pay_conference_fee !== false;
+              const confSt = m.conference_fee_status || 'none';
+              const activeSp = new Map();
+              for (const it of m.order_items || []) {
+                if (it.item_type === 'special_service' && it.service_id && it.status !== 'refunded') {
+                  activeSp.set(it.service_id, it.status);
+                }
+              }
+              return `
               <tr data-order-uid="${m.user_id}">
                 <td><strong>${esc(m.name)}</strong> (#${m.reg_no})</td>
-                <td><label><input type="checkbox" class="to-conf" /> ¥${Number(m.conference_fee).toFixed(2)}</label></td>
+                <td>
+                  <label style="${canConf ? '' : 'color:var(--muted);'}">
+                    <input type="checkbox" class="to-conf" ${canConf ? '' : 'disabled'} />
+                    ¥${Number(m.conference_fee).toFixed(2)}
+                    ${!canConf ? `<span class="badge ${confSt === 'paid' ? 'badge-success' : 'badge-warn'}">${esc(confSt)}</span>` : ''}
+                  </label>
+                </td>
                 <td><input type="number" class="to-nights" min="0" max="14" value="0" style="width:76px;" /> × ¥${Number(m.hotel_per_night).toFixed(0)}</td>
                 <td>
                   ${specials
-                    .map(
-                      (s) =>
-                        `<label style="margin-right:10px;font-weight:400;"><input type="checkbox" class="to-sp" value="${s.id}" /> ${esc(i18n.pick(s, 'title'))} (¥${Number(s.fee).toFixed(0)})</label>`
-                    )
+                    .map((s) => {
+                      const spSt = activeSp.get(s.id);
+                      const dis = Boolean(spSt);
+                      return `<label style="margin-right:10px;font-weight:400;${dis ? 'color:var(--muted);' : ''}"><input type="checkbox" class="to-sp" value="${s.id}" ${dis ? 'disabled' : ''} /> ${esc(i18n.pick(s, 'title'))} (¥${Number(s.fee).toFixed(0)}) ${spSt ? `<span class="badge ${spSt === 'paid' ? 'badge-success' : 'badge-warn'}">${esc(spSt)}</span>` : ''}</label>`;
+                    })
                     .join('')}
                 </td>
-              </tr>`
-            )
+              </tr>`;
+            })
             .join('')}
         </table>
       </div>
@@ -418,9 +433,10 @@ function drawTeam(root, state, data, onSessionChange) {
     const items = [];
     for (const r of rows) {
       const uid = Number(r.dataset.orderUid);
-      const payConf = r.querySelector('.to-conf').checked;
+      const confCb = r.querySelector('.to-conf');
+      const payConf = !confCb.disabled && confCb.checked;
       const nights = Number(r.querySelector('.to-nights').value || 0);
-      const spIds = [...r.querySelectorAll('.to-sp:checked')].map((c) => Number(c.value));
+      const spIds = [...r.querySelectorAll('.to-sp:checked:not(:disabled)')].map((c) => Number(c.value));
       if (payConf || nights > 0 || spIds.length > 0) {
         items.push({
           delegate_user_id: uid,

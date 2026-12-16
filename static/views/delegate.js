@@ -290,13 +290,26 @@ function renderPaymentTab(container, data, specials, payMethods, deadlines, refr
   const items = data.order_items || [];
   const refunds = data.refunds || [];
   const paidItems = items.filter((i) => i.status === 'paid');
+  const canPayConf = fees.can_pay_conference_fee !== false;
+  const confStatus = fees.conference_fee_status || 'none';
+  const activeServiceStatus = new Map();
+  for (const it of items) {
+    if (it.item_type === 'special_service' && it.service_id && it.status !== 'refunded') {
+      activeServiceStatus.set(it.service_id, it.status);
+    }
+  }
 
   container.innerHTML = `
     <div class="grid-2">
       <div class="card">
         <h3 class="card-title" style="margin-bottom:12px;">${esc(i18n.t('del.pay.select_items'))}</h3>
         <div class="form-group">
-          <label><input type="checkbox" id="pay-conf" checked /> ${esc(i18n.t('del.pay.conf_fee'))}: <strong>¥${Number(fees.conference_fee || 0).toFixed(2)}</strong></label>
+          <label style="${canPayConf ? '' : 'color:var(--muted);'}">
+            <input type="checkbox" id="pay-conf" ${canPayConf ? 'checked' : 'disabled'} />
+            ${esc(i18n.t('del.pay.conf_fee'))}: <strong>¥${Number(fees.conference_fee || 0).toFixed(2)}</strong>
+            ${!canPayConf ? `<span class="badge ${confStatus === 'paid' ? 'badge-success' : 'badge-warn'}">${esc(confStatus)}</span>` : ''}
+          </label>
+          ${!canPayConf ? `<span style="font-size:0.8rem;color:var(--muted);">${esc(i18n.t('del.pay.conf_already_covered'))}</span>` : ''}
         </div>
         <div class="form-group">
           <label>${esc(i18n.t('del.pay.hotel'))} (¥${Number(fees.hotel_per_night || 0).toFixed(2)} / night)</label>
@@ -305,10 +318,11 @@ function renderPaymentTab(container, data, specials, payMethods, deadlines, refr
         <div class="form-group">
           <label>${esc(i18n.t('del.pay.special'))}</label>
           ${specials
-            .map(
-              (s) =>
-                `<label style="font-weight:400;"><input type="checkbox" class="pay-sp-cb" value="${s.id}" /> ${esc(i18n.pick(s, 'title'))} (¥${Number(s.fee).toFixed(2)})</label>`
-            )
+            .map((s) => {
+              const st = activeServiceStatus.get(s.id);
+              const disabled = Boolean(st);
+              return `<label style="font-weight:400;${disabled ? 'color:var(--muted);' : ''}"><input type="checkbox" class="pay-sp-cb" value="${s.id}" ${disabled ? 'disabled' : ''} /> ${esc(i18n.pick(s, 'title'))} (¥${Number(s.fee).toFixed(2)}) ${st ? `<span class="badge ${st === 'paid' ? 'badge-success' : 'badge-warn'}">${esc(st)}</span>` : ''}</label>`;
+            })
             .join('')}
         </div>
         <button class="btn btn-primary" id="gen-order-btn">${esc(i18n.t('del.pay.generate_order'))}</button>
@@ -426,10 +440,11 @@ function renderPaymentTab(container, data, specials, payMethods, deadlines, refr
       const spIds = [...container.querySelectorAll('.pay-sp-cb:checked')].map((el) =>
         Number(el.value)
       );
+      const payConfEl = container.querySelector('#pay-conf');
       const res = await apiRequest('/delegate/orders', {
         method: 'POST',
         body: {
-          pay_conference_fee: container.querySelector('#pay-conf').checked,
+          pay_conference_fee: !payConfEl.disabled && payConfEl.checked,
           hotel_nights: Number(container.querySelector('#pay-hotel-nights').value || 0),
           special_service_ids: spIds,
         },

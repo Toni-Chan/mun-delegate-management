@@ -105,6 +105,7 @@
   "del.submit_slots": "Submit Interview Booking",
   "del.pay.select_items": "Select Payment Items",
   "del.pay.conf_fee": "Conference Fee",
+  "del.pay.conf_already_covered": "Already paid or pending confirmation (admission fee is charged only once; you may still order hotel or extra events)",
   "del.pay.hotel": "Conference Hotel Accommodation (nights)",
   "del.pay.special": "Special Services (auto-enrolls upon payment)",
   "del.pay.generate_order": "Generate Order & Transaction Serial",

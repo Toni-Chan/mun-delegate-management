@@ -79,6 +79,9 @@ impl From<rusqlite::Error> for AppError {
                 if detail.contains("assigned_delegate_id") || detail.contains("seats") {
                     return AppError::conflict("Seat is already assigned to another delegate (席位已被分配，不可重复)");
                 }
+                if detail.contains("order_items") {
+                    return AppError::conflict("Duplicate active fee item detected for this delegate (该费用项目已缴纳或存在待确认订单，不可重复下单)");
+                }
                 AppError::conflict(format!("Data constraint violation: {detail}"))
             }
             rusqlite::Error::QueryReturnedNoRows => AppError::not_found("Record not found"),

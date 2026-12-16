@@ -267,6 +267,24 @@ pub fn run_migrations(conn: &Connection) -> AppResult<()> {
         CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at DESC);
         ",
     )?;
+
+    // Enforce single active admission fee & special service at DB level (safe on existing DBs)
+    if let Err(err) = conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_unique_active_conference_fee
+         ON order_items(delegate_user_id)
+         WHERE item_type = 'conference_fee' AND status != 'refunded'",
+        [],
+    ) {
+        tracing::warn!("Could not create idx_unique_active_conference_fee (pre-existing duplicate rows?): {err}");
+    }
+    if let Err(err) = conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_unique_active_special_service
+         ON order_items(delegate_user_id, service_id)
+         WHERE item_type = 'special_service' AND status != 'refunded'",
+        [],
+    ) {
+        tracing::warn!("Could not create idx_unique_active_special_service (pre-existing duplicate rows?): {err}");
+    }
     Ok(())
 }
 

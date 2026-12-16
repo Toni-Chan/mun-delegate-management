@@ -559,3 +559,178 @@ async fn team_leader_and_committee_seat_generation_workflow() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(cres["seats_created"], 8);
 }
+
+#[tokio::test]
+async fn admission_fee_cannot_be_paid_twice_but_extra_events_and_post_refund_repay_work() {
+    let app = TestApp::new();
+
+    // Fetch conference special services
+    let (_, conf) = app.json_req(Method::GET, "/api/conference", None, None).await;
+    let sp1_id = conf["special_services"][0]["id"].as_i64().unwrap();
+    let sp2_id = conf["special_services"][1]["id"].as_i64().unwrap();
+
+    // Login as seeded delegate (lin.wei@zju.edu.cn — also team leader of ZJU delegation)
+    let (st, dlogin) = app
+        .json_req(
+            Method::POST,
+            "/api/auth/login",
+            None,
+            Some(json!({ "email": "lin.wei@zju.edu.cn", "password": "Delegate123!", "portal": "delegate" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let del_tok = dlogin["token"].as_str().unwrap().to_string();
+    let lin_uid = dlogin["user_id"].as_i64().unwrap();
+
+    // Initially can_pay_conference_fee == true
+    let (_, dash0) = app.json_req(Method::GET, "/api/delegate/dashboard", Some(&del_tok), None).await;
+    assert_eq!(dash0["my_fees"]["can_pay_conference_fee"], true);
+    assert_eq!(dash0["my_fees"]["conference_fee_status"], "none");
+
+    // 1. First order: pay conference fee + special service #1
+    let (st, ord1) = app
+        .json_req(
+            Method::POST,
+            "/api/delegate/orders",
+            Some(&del_tok),
+            Some(json!({ "pay_conference_fee": true, "hotel_nights": 0, "special_service_ids": [sp1_id] })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let order1_id = ord1["order_id"].as_i64().unwrap();
+
+    // Dashboard now reflects pending conference fee (can_pay_conference_fee == false)
+    let (_, dash1) = app.json_req(Method::GET, "/api/delegate/dashboard", Some(&del_tok), None).await;
+    assert_eq!(dash1["my_fees"]["can_pay_conference_fee"], false);
+    assert_eq!(dash1["my_fees"]["conference_fee_status"], "pending");
+
+    // 2. Trying to pay conference fee again (while pending) MUST fail with 409 Conflict
+    let (st, _) = app
+        .json_req(
+            Method::POST,
+            "/api/delegate/orders",
+            Some(&del_tok),
+            Some(json!({ "pay_conference_fee": true, "hotel_nights": 0, "special_service_ids": [sp2_id] })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // 3. Paying ONLY for extra special service #2 (without conference fee) SUCCEEDS
+    let (st, _) = app
+        .json_req(
+            Method::POST,
+            "/api/delegate/orders",
+            Some(&del_tok),
+            Some(json!({ "pay_conference_fee": false, "hotel_nights": 0, "special_service_ids": [sp2_id] })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Paying for special service #2 a second time MUST fail with 409 Conflict
+    let (st, _) = app
+        .json_req(
+            Method::POST,
+            "/api/delegate/orders",
+            Some(&del_tok),
+            Some(json!({ "pay_conference_fee": false, "hotel_nights": 0, "special_service_ids": [sp2_id] })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // 4. Finance verifies order 1 -> conference fee becomes "paid"
+    let (_, fin_login) = app
+        .json_req(
+            Method::POST,
+            "/api/auth/login",
+            None,
+            Some(json!({ "email": "finance@zjumun.org", "password": "Admin123!", "portal": "management" })),
+        )
+        .await;
+    let fin_tok = fin_login["token"].as_str().unwrap().to_string();
+
+    let (st, _) = app
+        .json_req(Method::POST, &format!("/api/mgmt/orders/{order1_id}/verify"), Some(&fin_tok), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Team batch order trying to charge conference_fee again for lin.wei MUST fail with 409 Conflict
+    let (st, _) = app
+        .json_req(
+            Method::POST,
+            "/api/team/orders",
+            Some(&del_tok),
+            Some(json!({
+                "items": [{
+                    "delegate_user_id": lin_uid,
+                    "pay_conference_fee": true,
+                    "hotel_nights": 1,
+                    "special_service_ids": []
+                }]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // Team batch order charging ONLY hotel nights for lin.wei SUCCEEDS
+    let (st, _) = app
+        .json_req(
+            Method::POST,
+            "/api/team/orders",
+            Some(&del_tok),
+            Some(json!({
+                "items": [{
+                    "delegate_user_id": lin_uid,
+                    "pay_conference_fee": false,
+                    "hotel_nights": 1,
+                    "special_service_ids": []
+                }]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 5. After conference fee is refunded and confirmed by Finance, delegate CAN pay it again
+    let (_, dash2) = app.json_req(Method::GET, "/api/delegate/dashboard", Some(&del_tok), None).await;
+    let conf_item_id = dash2["order_items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["item_type"] == "conference_fee")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+
+    let (st, _) = app
+        .json_req(
+            Method::POST,
+            "/api/delegate/refunds",
+            Some(&del_tok),
+            Some(json!({
+                "order_item_ids": [conf_item_id],
+                "method": "alipay",
+                "alipay_account": "lin@alipay.com"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (_, pays) = app.json_req(Method::GET, "/api/mgmt/payments", Some(&fin_tok), None).await;
+    let refund_id = pays["refunds"][0]["id"].as_i64().unwrap();
+    let (st, _) = app
+        .json_req(Method::POST, &format!("/api/mgmt/refunds/{refund_id}/verify"), Some(&fin_tok), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Now conference fee can be paid again!
+    let (_, dash3) = app.json_req(Method::GET, "/api/delegate/dashboard", Some(&del_tok), None).await;
+    assert_eq!(dash3["my_fees"]["can_pay_conference_fee"], true);
+    let (st, _) = app
+        .json_req(
+            Method::POST,
+            "/api/delegate/orders",
+            Some(&del_tok),
+            Some(json!({ "pay_conference_fee": true, "hotel_nights": 0, "special_service_ids": [] })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+}

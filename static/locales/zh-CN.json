@@ -105,6 +105,7 @@
   "del.submit_slots": "提交面试预约",
   "del.pay.select_items": "选择本次缴费项目",
   "del.pay.conf_fee": "参会会费",
+  "del.pay.conf_already_covered": "已缴纳或已有待确认订单（仅需缴纳一次，可直接选购住宿或特殊活动）",
   "del.pay.hotel": "组委合作酒店住宿（晚数）",
   "del.pay.special": "报名特殊服务（勾选即报名）",
   "del.pay.generate_order": "生成缴费订单与交易序列号",
