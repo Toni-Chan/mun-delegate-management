@@ -115,6 +115,11 @@ async function renderOverview(body, state) {
 }
 
 async function renderDelegates(body, state, dropped, perms) {
+  const me = state.me || {};
+  const canFullIdExport =
+    me.mgmt_role === 'admin' ||
+    me.mgmt_role === 'super_team' ||
+    me.mgmt_role === 'delegate_control';
   const qs = new URLSearchParams({
     dropped: String(dropped),
     sort_by: sortBy,
@@ -131,7 +136,20 @@ async function renderDelegates(body, state, dropped, perms) {
         <div class="inline-row">
           <input type="text" id="del-search" value="${esc(searchQ)}" placeholder="Search name/school/email/phone..." style="width:230px;" />
           <button class="btn btn-outline btn-sm" id="del-search-btn">${esc(i18n.t('common.search'))}</button>
-          ${!dropped ? `<a class="btn btn-gold btn-sm" href="/api/mgmt/delegates/export?dropped=false">${esc(i18n.t('common.export_excel'))}</a>` : ''}
+          ${
+            !dropped
+              ? `
+                <a class="btn btn-gold btn-sm" href="/api/mgmt/delegates/export?dropped=false">${esc(i18n.t('common.export_excel'))}</a>
+                <a class="btn btn-outline btn-sm" href="/api/mgmt/export/delegates.csv">Export CSV (No ID / 无证件号)</a>
+                ${
+                  canFullIdExport
+                    ? `<button class="btn btn-danger btn-sm" id="btn-export-hotel-xlsx" title="Includes unmasked ID/Passport & Hotel Nights (Audited)">Hotel Excel w/ Full ID (.xlsx) 🔒</button>
+                       <button class="btn btn-outline btn-sm" id="btn-export-hotel-csv" title="Includes unmasked ID/Passport & Hotel Nights (Audited)">Hotel CSV w/ Full ID (.csv) 🔒</button>`
+                    : ''
+                }
+              `
+              : ''
+          }
         </div>
       </div>
 
@@ -191,6 +209,26 @@ async function renderDelegates(body, state, dropped, perms) {
   body.querySelector('#del-search-btn').addEventListener('click', () => {
     searchQ = body.querySelector('#del-search').value;
     renderDelegates(body, state, dropped, perms);
+  });
+
+  body.querySelector('#btn-export-hotel-xlsx')?.addEventListener('click', () => {
+    if (
+      confirm(
+        'Export Excel with UNMASKED National IDs / Passports for hotel check-in? This sensitive export will be recorded in the audit log. / 确认导出含完整证件号的酒店入住 Excel？本次导出将记入安全审计日志。'
+      )
+    ) {
+      window.location.href = '/api/mgmt/delegates/export?dropped=false&include_full_id=true';
+    }
+  });
+
+  body.querySelector('#btn-export-hotel-csv')?.addEventListener('click', () => {
+    if (
+      confirm(
+        'Export CSV with UNMASKED National IDs / Passports for hotel check-in? This sensitive export will be recorded in the audit log. / 确认导出含完整证件号的酒店入住 CSV？本次导出将记入安全审计日志。'
+      )
+    ) {
+      window.location.href = '/api/mgmt/export/delegates.csv?include_full_id=true';
+    }
   });
 
   body.querySelectorAll('th.sortable').forEach((th) => {
@@ -569,6 +607,7 @@ async function renderRound2(body, state) {
             ${committees.map((c) => `<option value="${c.id}" ${cid === c.id ? 'selected' : ''}>${esc(c.name)} (${esc(c.round2_type)})</option>`).join('')}
           </select>
           <label style="font-size:0.84rem;"><input type="checkbox" id="r2-prio" ${r2Priority ? 'checked' : ''} /> Priority: Submitted R2 / Booked Interview</label>
+          <a class="btn btn-outline btn-sm" href="/api/mgmt/export/delegates.csv${cid ? `?committee_id=${cid}` : ''}">Committee CSV (No ID)</a>
           <a class="btn btn-gold btn-sm" href="/api/mgmt/delegates/export?dropped=false${cid ? `&committee_id=${cid}` : ''}">${esc(i18n.t('common.export_excel'))}</a>
         </div>
       </div>
@@ -893,6 +932,10 @@ async function renderPrintAndCsvCenter(body, state, perms) {
   const committees = state.committees || [];
   const lockedCid = me.mgmt_role === 'dais' ? me.assigned_committee_id : null;
   const canUploadTpl = perms.has('edit_conference') || perms.has('edit_committee');
+  const canFullIdExport =
+    me.mgmt_role === 'admin' ||
+    me.mgmt_role === 'super_team' ||
+    me.mgmt_role === 'delegate_control';
   const selectedCid = lockedCid || Number(body.dataset.printCid || 0);
   const cidQuery = selectedCid ? `&committee_id=${selectedCid}` : '';
   const cidQueryOnly = selectedCid ? `?committee_id=${selectedCid}` : '';
@@ -911,11 +954,17 @@ async function renderPrintAndCsvCenter(body, state, perms) {
       </div>
 
       <div class="notice-box gold">
-        <strong>CSV Downloads for Conference Operations / 会场系统数据导出：</strong>
-        Export UTF-8 CSV lists of delegates and countries (including <code>voting_rights</code> for external speaking-order &amp; voting systems).
+        <strong>CSV &amp; Hotel Check-In Exports / 会场系统与酒店数据导出：</strong>
+        Standard CSVs omit all National ID / Passport numbers (safe for Dais committee rosters). Authorized staff can export audited hotel check-in rosters with full IDs.
         <div class="inline-row" style="margin-top:10px;">
-          <a class="btn btn-primary btn-sm" href="/api/mgmt/export/delegates.csv${cidQueryOnly}">Download Delegate List (.csv) / 下载代表名单 CSV</a>
+          <a class="btn btn-primary btn-sm" href="/api/mgmt/export/delegates.csv${cidQueryOnly}">Download Delegate List (.csv, No ID) / 下载代表名单 CSV</a>
           <a class="btn btn-gold btn-sm" href="/api/mgmt/export/countries.csv${cidQueryOnly}">Download Country &amp; Voting List (.csv) / 下载国家与投票名单 CSV</a>
+          ${
+            canFullIdExport
+              ? `<button class="btn btn-danger btn-sm" id="print-hotel-xlsx">Hotel Excel w/ Full ID (.xlsx) 🔒</button>
+                 <button class="btn btn-outline btn-sm" id="print-hotel-csv">Hotel CSV w/ Full ID (.csv) 🔒</button>`
+              : ''
+          }
         </div>
       </div>
     </div>
@@ -982,6 +1031,18 @@ async function renderPrintAndCsvCenter(body, state, perms) {
   body.querySelector('#print-cid-sel').addEventListener('change', (e) => {
     body.dataset.printCid = e.target.value;
     renderPrintAndCsvCenter(body, state, perms);
+  });
+
+  body.querySelector('#print-hotel-xlsx')?.addEventListener('click', () => {
+    if (confirm('Export Excel with UNMASKED National IDs / Passports for hotel check-in? (Audited)')) {
+      window.location.href = `/api/mgmt/delegates/export?dropped=false&include_full_id=true${cidQuery}`;
+    }
+  });
+
+  body.querySelector('#print-hotel-csv')?.addEventListener('click', () => {
+    if (confirm('Export CSV with UNMASKED National IDs / Passports for hotel check-in? (Audited)')) {
+      window.location.href = `/api/mgmt/export/delegates.csv?include_full_id=true${cidQuery}`;
+    }
   });
 
   body.querySelector('#tpl-placard-up')?.addEventListener('click', async () => {

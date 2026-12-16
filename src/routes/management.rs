@@ -180,6 +180,7 @@ pub struct DelegateListQuery {
     pub q: Option<String>,
     pub committee_id: Option<i64>,
     pub priority_round2: Option<bool>,
+    pub include_full_id: Option<bool>,
 }
 
 fn query_delegates_list(
@@ -192,8 +193,10 @@ fn query_delegates_list(
     sort_by: Option<&str>,
     sort_dir: Option<&str>,
     priority_round2: bool,
+    include_full_id: bool,
 ) -> AppResult<Vec<Value>> {
     let can_reveal_id_card = ctx.can_view_id_card();
+    let expose_full_id = include_full_id && can_reveal_id_card;
     let dir = if sort_dir.unwrap_or("asc").eq_ignore_ascii_case("desc") {
         "DESC"
     } else {
@@ -231,7 +234,8 @@ fn query_delegates_list(
                 d.is_dropped, d.drop_requested,
                 COALESCE((SELECT SUM(oi.amount) FROM order_items oi WHERE oi.delegate_user_id = d.user_id AND oi.status = 'paid'), 0.0) AS paid_total,
                 COALESCE((SELECT SUM(oi.amount) FROM order_items oi WHERE oi.delegate_user_id = d.user_id AND oi.status = 'pending'), 0.0) AS pending_total,
-                d.id_type
+                d.id_type,
+                COALESCE((SELECT SUM(oi.nights) FROM order_items oi WHERE oi.delegate_user_id = d.user_id AND oi.item_type = 'hotel' AND oi.status != 'refunded'), 0) AS hotel_nights
          FROM delegates d
          JOIN users u ON u.id = d.user_id
          LEFT JOIN teams t ON t.id = d.team_id
@@ -261,7 +265,11 @@ fn query_delegates_list(
                 String::new()
             } else {
                 let plain_id = cipher.decrypt(&stored_id_card).unwrap_or(stored_id_card);
-                mask_id_card(&plain_id)
+                if expose_full_id {
+                    plain_id
+                } else {
+                    mask_id_card(&plain_id)
+                }
             };
             Ok((
                 uid,
@@ -278,6 +286,7 @@ fn query_delegates_list(
                     "id_type": id_type,
                     "id_card": id_card,
                     "can_reveal_id_card": can_reveal_id_card,
+                    "hotel_nights": r.get::<_, i64>(43)?,
                     "delegate_type": r.get::<_, String>(10)?,
                     "participation_mode": r.get::<_, String>(11)?,
                     "team_id": r.get::<_, Option<i64>>(12)?,
@@ -366,6 +375,7 @@ pub async fn list_delegates(
         query.sort_by.as_deref(),
         query.sort_dir.as_deref(),
         query.priority_round2.unwrap_or(false),
+        false,
     )?;
     Ok(Json(json!({ "delegates": list })))
 }
@@ -1449,6 +1459,8 @@ pub async fn list_notifications(
 }
 
 /// Management.DeleCtrl.Output / Academic exports (Excel .xlsx)
+/// Pass `?include_full_id=true` (strictly for Delegate Control / Super Team / Admin, audited)
+/// when generating Excel rosters for hotel management batch check-in.
 pub async fn export_delegates_xlsx(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1458,16 +1470,30 @@ pub async fn export_delegates_xlsx(
     let ctx = authenticate(&conn, &headers)?;
     ctx.require_perm(PERM_VIEW_DELEGATES)?;
 
+    let want_full_id = query.include_full_id.unwrap_or(false);
+    if want_full_id && !ctx.can_view_id_card() {
+        return Err(AppError::forbidden(
+            "Only Delegate Control, Super Team, or Admin may export unmasked ID / Passport numbers (仅代表控制、最高权限团队及管理员可导出完整证件号)",
+        ));
+    }
+
+    let effective_committee = if ctx.mgmt_role.as_deref() == Some("dais") {
+        ctx.assigned_committee_id.or(query.committee_id)
+    } else {
+        query.committee_id
+    };
+
     let list = query_delegates_list(
         &conn,
         &state.cipher,
         &ctx,
         query.dropped.unwrap_or(false),
         query.q.as_deref(),
-        query.committee_id,
+        effective_committee,
         query.sort_by.as_deref(),
         query.sort_dir.as_deref(),
         query.priority_round2.unwrap_or(false),
+        want_full_id,
     )?;
 
     let cols = [
@@ -1477,13 +1503,19 @@ pub async fn export_delegates_xlsx(
         "School",
         "Email",
         "Phone",
-        "ID Card",
+        "ID Type",
+        if want_full_id {
+            "ID / Passport Number"
+        } else {
+            "ID Card (Masked)"
+        },
         "Type",
         "Team",
         "1st Choice",
         "2nd Choice",
         "Assigned Committee",
         "Assigned Seat",
+        "Hotel Nights",
         "R1 Review",
         "R2 Review",
         "Paid (CNY)",
@@ -1499,6 +1531,7 @@ pub async fn export_delegates_xlsx(
                 d["school"].as_str().unwrap_or("").to_string(),
                 d["email"].as_str().unwrap_or("").to_string(),
                 d["phone"].as_str().unwrap_or("").to_string(),
+                d["id_type"].as_str().unwrap_or("").to_string(),
                 d["id_card"].as_str().unwrap_or("").to_string(),
                 d["delegate_type"].as_str().unwrap_or("").to_string(),
                 d["team_name"].as_str().unwrap_or("").to_string(),
@@ -1506,6 +1539,7 @@ pub async fn export_delegates_xlsx(
                 d["second_choice_committee_name"].as_str().unwrap_or("").to_string(),
                 d["assigned_committee_name"].as_str().unwrap_or("").to_string(),
                 d["assigned_seat_label"].as_str().unwrap_or("").to_string(),
+                d["hotel_nights"].to_string(),
                 d["round1_review"].as_str().unwrap_or("").to_string(),
                 d["round2_review"].as_str().unwrap_or("").to_string(),
                 format!("{:.2}", d["paid_total"].as_f64().unwrap_or(0.0)),
@@ -1515,16 +1549,24 @@ pub async fn export_delegates_xlsx(
         .collect();
 
     let bytes = build_xlsx("Delegates", &cols, &rows)?;
+    let (action, filename) = if want_full_id {
+        (
+            "Security.ExportDelegatesWithFullId",
+            "delegates-hotel-full-id.xlsx",
+        )
+    } else {
+        ("Management.DeleCtrl.Output", "delegates.xlsx")
+    };
     log_audit(
         &conn,
         "management",
         Some(ctx.principal_id),
         &ctx.email,
-        "Management.DeleCtrl.Output",
-        "delegates.xlsx",
-        &format!("rows={}", rows.len()),
+        action,
+        filename,
+        &format!("rows={}, full_id={want_full_id}", rows.len()),
     );
-    xlsx_response("delegates.xlsx", bytes)
+    xlsx_response(filename, bytes)
 }
 
 /// Management.SpecialCtrl.Download (Excel .xlsx)
@@ -1603,9 +1645,13 @@ fn csv_response(filename: &str, csv_body: String) -> AppResult<Response> {
 #[derive(Deserialize)]
 pub struct CsvExportQuery {
     pub committee_id: Option<i64>,
+    pub include_full_id: Option<bool>,
 }
 
-/// Export Delegate List as CSV (Item 7)
+/// Export Delegate List as CSV (Item 7).
+/// - Default (and always for Dais): omits ID columns completely so committee CSVs never leak IDs.
+/// - Optional `?include_full_id=true` (strictly for Delegate Control / Super Team / Admin, audited):
+///   includes decrypted ID Type, ID Number, and Hotel Nights for hotel check-in batch import.
 pub async fn export_delegates_csv(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1614,6 +1660,13 @@ pub async fn export_delegates_csv(
     let conn = state.db.lock().unwrap();
     let ctx = authenticate(&conn, &headers)?;
     ctx.require_perm(PERM_VIEW_DELEGATES)?;
+
+    let want_full_id = query.include_full_id.unwrap_or(false);
+    if want_full_id && !ctx.can_view_id_card() {
+        return Err(AppError::forbidden(
+            "Only Delegate Control, Super Team, or Admin may export unmasked ID / Passport numbers (仅代表控制、最高权限团队及管理员可导出完整证件号)",
+        ));
+    }
 
     let cid = if ctx.mgmt_role.as_deref() == Some("dais") {
         ctx.assigned_committee_id.or(query.committee_id)
@@ -1624,7 +1677,9 @@ pub async fn export_delegates_csv(
     let mut stmt = conn.prepare(
         "SELECT d.reg_no, d.name, d.gender, d.school, d.delegate_type,
                 COALESCE(c.name, ''), COALESCE(s.delegation_name, ''), COALESCE(s.seat_label, ''),
-                COALESCE(s.role_type, ''), u.email, d.phone, COALESCE(t.name, '')
+                COALESCE(s.role_type, ''), u.email, d.phone, COALESCE(t.name, ''),
+                d.id_type, d.id_card,
+                COALESCE((SELECT SUM(oi.nights) FROM order_items oi WHERE oi.delegate_user_id = d.user_id AND oi.item_type = 'hotel' AND oi.status != 'refunded'), 0) AS hotel_nights
          FROM delegates d
          JOIN users u ON u.id = d.user_id
          LEFT JOIN committees c ON c.id = d.assigned_committee_id
@@ -1635,24 +1690,46 @@ pub async fn export_delegates_csv(
     )?;
 
     let mut wtr = csv::Writer::from_writer(Vec::new());
-    wtr.write_record([
-        "reg_no",
-        "name",
-        "gender",
-        "school",
-        "delegate_type",
-        "committee",
-        "delegation",
-        "seat_label",
-        "role_type",
-        "email",
-        "phone",
-        "team",
-    ])
-    .map_err(|e| AppError::internal(format!("CSV write error: {e}")))?;
+    if want_full_id {
+        wtr.write_record([
+            "reg_no",
+            "name",
+            "gender",
+            "school",
+            "delegate_type",
+            "committee",
+            "delegation",
+            "seat_label",
+            "role_type",
+            "email",
+            "phone",
+            "team",
+            "id_type",
+            "id_number",
+            "hotel_nights",
+        ])
+        .map_err(|e| AppError::internal(format!("CSV write error: {e}")))?;
+    } else {
+        wtr.write_record([
+            "reg_no",
+            "name",
+            "gender",
+            "school",
+            "delegate_type",
+            "committee",
+            "delegation",
+            "seat_label",
+            "role_type",
+            "email",
+            "phone",
+            "team",
+        ])
+        .map_err(|e| AppError::internal(format!("CSV write error: {e}")))?;
+    }
 
+    let mut row_count = 0usize;
     let rows = stmt.query_map(params![cid], |r| {
-        Ok(vec![
+        let mut rec = vec![
             r.get::<_, i64>(0)?.to_string(),
             r.get::<_, String>(1)?,
             r.get::<_, String>(2)?,
@@ -1665,10 +1742,25 @@ pub async fn export_delegates_csv(
             r.get::<_, String>(9)?,
             r.get::<_, String>(10)?,
             r.get::<_, String>(11)?,
-        ])
+        ];
+        if want_full_id {
+            let id_type: String = r.get(12)?;
+            let stored_id: String = r.get(13)?;
+            let plain_id = if stored_id.is_empty() || stored_id.starts_with("exempt:") {
+                String::new()
+            } else {
+                state.cipher.decrypt(&stored_id).unwrap_or(stored_id)
+            };
+            let hotel_nights: i64 = r.get(14)?;
+            rec.push(id_type);
+            rec.push(plain_id);
+            rec.push(hotel_nights.to_string());
+        }
+        Ok(rec)
     })?;
     for row in rows {
         let rec = row?;
+        row_count += 1;
         wtr.write_record(&rec)
             .map_err(|e| AppError::internal(format!("CSV write error: {e}")))?;
     }
@@ -1676,7 +1768,22 @@ pub async fn export_delegates_csv(
         .into_inner()
         .map_err(|e| AppError::internal(format!("CSV finalize error: {e}")))?;
     let csv_str = String::from_utf8_lossy(&csv_bytes).to_string();
-    csv_response("delegates.csv", csv_str)
+
+    let filename = if want_full_id {
+        log_audit(
+            &conn,
+            "management",
+            Some(ctx.principal_id),
+            &ctx.email,
+            "Security.ExportDelegatesCsvWithFullId",
+            "delegates-hotel-full-id.csv",
+            &format!("rows={row_count}"),
+        );
+        "delegates-hotel-full-id.csv"
+    } else {
+        "delegates.csv"
+    };
+    csv_response(filename, csv_str)
 }
 
 /// Export Country / Delegation List CSV for external conference speaking-order & voting systems (Item 7)

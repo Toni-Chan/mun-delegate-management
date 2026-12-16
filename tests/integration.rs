@@ -1043,7 +1043,63 @@ async fn security_rbac_admin_reset_id_modes_and_psd_print_workflows() {
         .raw_req(Method::GET, "/api/mgmt/export/delegates.csv", Some(&adm_tok))
         .await;
     assert_eq!(st, StatusCode::OK);
-    assert!(String::from_utf8_lossy(&del_csv).contains("reg_no,name,gender"));
+    let del_csv_text = String::from_utf8_lossy(&del_csv);
+    assert!(del_csv_text.contains("reg_no,name,gender"));
+    // Default CSV never leaks National IDs / Passports
+    assert!(!del_csv_text.contains("GB1234567"));
+    assert!(!del_csv_text.contains("310110200308190013"));
+
+    // Dais downloading their own committee's delegate CSV gets their committee without any ID leak
+    let (st, dais_csv) = app
+        .raw_req(Method::GET, "/api/mgmt/export/delegates.csv", Some(&dais_tok))
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let dais_csv_text = String::from_utf8_lossy(&dais_csv);
+    assert!(dais_csv_text.contains("陈宇"));
+    assert!(!dais_csv_text.contains("310110200308190013"));
+    assert!(!dais_csv_text.contains("id_number"));
+
+    // Dais attempting unmasked hotel export MUST be rejected (403 Forbidden)
+    let (st, _) = app
+        .raw_req(
+            Method::GET,
+            "/api/mgmt/delegates/export?include_full_id=true",
+            Some(&dais_tok),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = app
+        .raw_req(
+            Method::GET,
+            "/api/mgmt/export/delegates.csv?include_full_id=true",
+            Some(&dais_tok),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Admin exporting hotel check-in Excel & CSV with include_full_id=true SUCCEEDS with decrypted IDs
+    let (st, hotel_xlsx) = app
+        .raw_req(
+            Method::GET,
+            "/api/mgmt/delegates/export?include_full_id=true",
+            Some(&adm_tok),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(&hotel_xlsx[0..2], b"PK");
+
+    let (st, hotel_csv) = app
+        .raw_req(
+            Method::GET,
+            "/api/mgmt/export/delegates.csv?include_full_id=true",
+            Some(&adm_tok),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let hotel_csv_text = String::from_utf8_lossy(&hotel_csv);
+    assert!(hotel_csv_text.contains("id_type,id_number,hotel_nights"));
+    assert!(hotel_csv_text.contains("GB1234567"));
+    assert!(hotel_csv_text.contains("310110200308190013"));
 
     let (st, country_csv) = app
         .raw_req(
