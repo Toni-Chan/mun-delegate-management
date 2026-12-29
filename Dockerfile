@@ -7,6 +7,7 @@ COPY src ./src
 RUN cargo build --release
 
 FROM debian:bookworm-slim
+LABEL org.opencontainers.image.licenses="LicenseRef-MITNC-1.0"
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \

@@ -1,5 +1,7 @@
 # MUN Delegate Management System (浙大模联代表管理系统)
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
 A full-stack, database-backed **Model United Nations Delegate Management System** built with **Rust (Axum)** and **SQLite**, featuring a responsive mobile & desktop web UI with an extensible bilingual i18n architecture (`zh-CN` / `en-US`, ready for additional locales).
 
 Implemented against the **浙大模联代表管理系统 需求文档 ver 0.2** specification.
@@ -116,3 +118,9 @@ UI translations live under `static/locales/`:
 ```bash
 cargo test
 ```
+
+---
+
+## License
+
+Licensed under the [MIT + NO CLAUDE License (`MITNC-1.0`)](LICENSE) (`LicenseRef-MITNC-1.0`, source-available) — MIT-style permissions for all non-excluded parties; excludes Anthropic, PBC and its Affiliates, with text-and-data-mining rights reserved.

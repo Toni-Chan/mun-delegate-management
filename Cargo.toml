@@ -3,6 +3,7 @@ name = "mun-delegate-management"
 version = "0.2.0"
 edition = "2021"
 description = "Model United Nations Delegate Management System (浙大模联代表管理系统)"
+license-file = "LICENSE"
 
 [dependencies]
 axum = { version = "0.8", features = ["multipart"] }
